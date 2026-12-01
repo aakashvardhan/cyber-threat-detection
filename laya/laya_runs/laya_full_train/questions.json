@@ -1,0 +1,330 @@
+{
+  "detection": {
+    "type": "choice",
+    "instructions": "Classify this five-minute source-to-destination communication using the traffic evidence.",
+    "criteria": {
+      "A": "Benign communication.",
+      "B": "Attack-related communication."
+    }
+  },
+  "tactic_Collection": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Collection: Gather data of interest.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Command and Control": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Command and Control: Communicate with compromised systems.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Credential Access": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Credential Access: Obtain account credentials.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Defense Evasion": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Defense Evasion: Avoid detection or security controls.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Discovery": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Discovery: Learn about an accessed environment.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Execution": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Execution: Run adversary-controlled code.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Exfiltration": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Exfiltration: Remove data from the environment.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Initial Access": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Initial Access: Gain an initial foothold.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Lateral Movement": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Lateral Movement: Move to other systems.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Persistence": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Persistence: Maintain access across interruptions.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Privilege Escalation": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Privilege Escalation: Obtain higher permissions.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Reconnaissance": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Reconnaissance: Gather information to plan an attack.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "tactic_Resource Development": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? Resource Development: Establish resources for an attack.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1016": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1016 System Network Configuration Discovery: Discover network configuration on a system.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1018": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1018 Remote System Discovery: Identify other systems on a network.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1046": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1046 Network Service Discovery: Discover services exposed by network hosts.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1048": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1048 Exfiltration Over Alternative Protocol: Transfer stolen data using an alternative network protocol.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1059": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1059 Command and Scripting Interpreter: Execute commands through a command or scripting interpreter.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1071": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1071 Application Layer Protocol: Use application-layer protocols for command and control.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1078": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1078 Valid Accounts: Use legitimate account credentials for adversary access.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1110": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1110 Brute Force: Attempt repeated guesses or trials to obtain credentials.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1112": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1112 Modify Registry: Modify operating-system registry settings.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1133": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1133 External Remote Services: Use external remote services to gain or maintain access.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1136": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1136 Create Account: Create accounts to support adversary access.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1190": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1190 Exploit Public-Facing Application: Exploit a vulnerability in an externally accessible application.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1203": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1203 Exploitation for Client Execution: Exploit client software to execute malicious code.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1204": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1204 User Execution: Rely on user actions to execute malicious content.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1210": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1210 Exploitation of Remote Services: Exploit remote services to access other systems.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1505": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1505 Server Software Component: Abuse server software components for persistent access.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1546": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1546 Event Triggered Execution: Trigger malicious execution through system or application events.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1547": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1547 Boot or Logon Autostart Execution: Configure automatic execution during boot or logon.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1548": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1548 Abuse Elevation Control Mechanism: Abuse mechanisms that control elevation of privileges.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1557": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1557 Adversary-in-the-Middle: Position an adversary between communicating parties.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1566": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1566 Phishing: Send deceptive messages to obtain access or execution.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1571": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1571 Non-Standard Port: Use protocols on ports where they are not normally expected.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1587": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1587 Develop Capabilities: Develop capabilities for use in later attacks.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1589": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1589 Gather Victim Identity Information: Gather information about victim identities before compromise.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1590": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1590 Gather Victim Network Information: Gather information about a victim network before compromise.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1592": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1592 Gather Victim Host Information: Gather information about victim hosts before compromise.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  },
+  "mitre_T1595": {
+    "type": "choice",
+    "instructions": "Is this attack label present in the communication? T1595 Active Scanning: Actively probe a target to gather reconnaissance information.",
+    "criteria": {
+      "A": "Absent.",
+      "B": "Present."
+    }
+  }
+}
