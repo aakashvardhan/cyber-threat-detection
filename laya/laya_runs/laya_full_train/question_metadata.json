@@ -1,0 +1,207 @@
+[
+  {
+    "qid": "detection",
+    "task": "binary",
+    "label": "attack"
+  },
+  {
+    "qid": "tactic_Collection",
+    "task": "tactic",
+    "label": "Collection"
+  },
+  {
+    "qid": "tactic_Command and Control",
+    "task": "tactic",
+    "label": "Command and Control"
+  },
+  {
+    "qid": "tactic_Credential Access",
+    "task": "tactic",
+    "label": "Credential Access"
+  },
+  {
+    "qid": "tactic_Defense Evasion",
+    "task": "tactic",
+    "label": "Defense Evasion"
+  },
+  {
+    "qid": "tactic_Discovery",
+    "task": "tactic",
+    "label": "Discovery"
+  },
+  {
+    "qid": "tactic_Execution",
+    "task": "tactic",
+    "label": "Execution"
+  },
+  {
+    "qid": "tactic_Exfiltration",
+    "task": "tactic",
+    "label": "Exfiltration"
+  },
+  {
+    "qid": "tactic_Initial Access",
+    "task": "tactic",
+    "label": "Initial Access"
+  },
+  {
+    "qid": "tactic_Lateral Movement",
+    "task": "tactic",
+    "label": "Lateral Movement"
+  },
+  {
+    "qid": "tactic_Persistence",
+    "task": "tactic",
+    "label": "Persistence"
+  },
+  {
+    "qid": "tactic_Privilege Escalation",
+    "task": "tactic",
+    "label": "Privilege Escalation"
+  },
+  {
+    "qid": "tactic_Reconnaissance",
+    "task": "tactic",
+    "label": "Reconnaissance"
+  },
+  {
+    "qid": "tactic_Resource Development",
+    "task": "tactic",
+    "label": "Resource Development"
+  },
+  {
+    "qid": "mitre_T1016",
+    "task": "mitre",
+    "label": "T1016"
+  },
+  {
+    "qid": "mitre_T1018",
+    "task": "mitre",
+    "label": "T1018"
+  },
+  {
+    "qid": "mitre_T1046",
+    "task": "mitre",
+    "label": "T1046"
+  },
+  {
+    "qid": "mitre_T1048",
+    "task": "mitre",
+    "label": "T1048"
+  },
+  {
+    "qid": "mitre_T1059",
+    "task": "mitre",
+    "label": "T1059"
+  },
+  {
+    "qid": "mitre_T1071",
+    "task": "mitre",
+    "label": "T1071"
+  },
+  {
+    "qid": "mitre_T1078",
+    "task": "mitre",
+    "label": "T1078"
+  },
+  {
+    "qid": "mitre_T1110",
+    "task": "mitre",
+    "label": "T1110"
+  },
+  {
+    "qid": "mitre_T1112",
+    "task": "mitre",
+    "label": "T1112"
+  },
+  {
+    "qid": "mitre_T1133",
+    "task": "mitre",
+    "label": "T1133"
+  },
+  {
+    "qid": "mitre_T1136",
+    "task": "mitre",
+    "label": "T1136"
+  },
+  {
+    "qid": "mitre_T1190",
+    "task": "mitre",
+    "label": "T1190"
+  },
+  {
+    "qid": "mitre_T1203",
+    "task": "mitre",
+    "label": "T1203"
+  },
+  {
+    "qid": "mitre_T1204",
+    "task": "mitre",
+    "label": "T1204"
+  },
+  {
+    "qid": "mitre_T1210",
+    "task": "mitre",
+    "label": "T1210"
+  },
+  {
+    "qid": "mitre_T1505",
+    "task": "mitre",
+    "label": "T1505"
+  },
+  {
+    "qid": "mitre_T1546",
+    "task": "mitre",
+    "label": "T1546"
+  },
+  {
+    "qid": "mitre_T1547",
+    "task": "mitre",
+    "label": "T1547"
+  },
+  {
+    "qid": "mitre_T1548",
+    "task": "mitre",
+    "label": "T1548"
+  },
+  {
+    "qid": "mitre_T1557",
+    "task": "mitre",
+    "label": "T1557"
+  },
+  {
+    "qid": "mitre_T1566",
+    "task": "mitre",
+    "label": "T1566"
+  },
+  {
+    "qid": "mitre_T1571",
+    "task": "mitre",
+    "label": "T1571"
+  },
+  {
+    "qid": "mitre_T1587",
+    "task": "mitre",
+    "label": "T1587"
+  },
+  {
+    "qid": "mitre_T1589",
+    "task": "mitre",
+    "label": "T1589"
+  },
+  {
+    "qid": "mitre_T1590",
+    "task": "mitre",
+    "label": "T1590"
+  },
+  {
+    "qid": "mitre_T1592",
+    "task": "mitre",
+    "label": "T1592"
+  },
+  {
+    "qid": "mitre_T1595",
+    "task": "mitre",
+    "label": "T1595"
+  }
+]
