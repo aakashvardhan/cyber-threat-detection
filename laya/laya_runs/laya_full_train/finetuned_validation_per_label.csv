@@ -1,0 +1,42 @@
+qid,task,label,evaluated_rows,positive_support,predicted_positive,precision,recall,f1,pr_auc_ap
+detection,binary,attack,2000,164,163,1.0,0.9939024390243902,0.9969418960244648,0.9984478935698448
+tactic_Collection,tactic,Collection,2000,0,6,0.0,0.0,0.0,
+tactic_Command and Control,tactic,Command and Control,2000,0,7,0.0,0.0,0.0,
+tactic_Credential Access,tactic,Credential Access,2000,17,17,1.0,1.0,1.0,1.0
+tactic_Defense Evasion,tactic,Defense Evasion,2000,21,21,1.0,1.0,1.0,1.0000000000000002
+tactic_Discovery,tactic,Discovery,2000,0,3,0.0,0.0,0.0,
+tactic_Execution,tactic,Execution,2000,0,7,0.0,0.0,0.0,
+tactic_Exfiltration,tactic,Exfiltration,2000,4,8,0.5,1.0,0.6666666666666666,1.0
+tactic_Initial Access,tactic,Initial Access,2000,16,16,1.0,1.0,1.0,1.0
+tactic_Lateral Movement,tactic,Lateral Movement,2000,0,9,0.0,0.0,0.0,
+tactic_Persistence,tactic,Persistence,2000,0,6,0.0,0.0,0.0,
+tactic_Privilege Escalation,tactic,Privilege Escalation,2000,0,14,0.0,0.0,0.0,
+tactic_Reconnaissance,tactic,Reconnaissance,2000,114,113,1.0,0.9912280701754386,0.9955947136563876,0.996035762483131
+tactic_Resource Development,tactic,Resource Development,2000,0,10,0.0,0.0,0.0,
+mitre_T1016,mitre,T1016,2000,0,7,0.0,0.0,0.0,
+mitre_T1018,mitre,T1018,2000,0,8,0.0,0.0,0.0,
+mitre_T1046,mitre,T1046,2000,0,4,0.0,0.0,0.0,
+mitre_T1048,mitre,T1048,2000,4,8,0.5,1.0,0.6666666666666666,0.95
+mitre_T1059,mitre,T1059,2000,0,7,0.0,0.0,0.0,
+mitre_T1071,mitre,T1071,2000,0,7,0.0,0.0,0.0,
+mitre_T1078,mitre,T1078,2000,21,21,1.0,1.0,1.0,1.0000000000000002
+mitre_T1110,mitre,T1110,2000,17,17,1.0,1.0,1.0,1.0
+mitre_T1112,mitre,T1112,2000,0,8,0.0,0.0,0.0,
+mitre_T1133,mitre,T1133,2000,0,7,0.0,0.0,0.0,
+mitre_T1136,mitre,T1136,2000,0,8,0.0,0.0,0.0,
+mitre_T1190,mitre,T1190,2000,16,16,1.0,1.0,1.0,1.0
+mitre_T1203,mitre,T1203,2000,0,7,0.0,0.0,0.0,
+mitre_T1204,mitre,T1204,2000,0,7,0.0,0.0,0.0,
+mitre_T1210,mitre,T1210,2000,0,8,0.0,0.0,0.0,
+mitre_T1505,mitre,T1505,2000,0,8,0.0,0.0,0.0,
+mitre_T1546,mitre,T1546,2000,0,8,0.0,0.0,0.0,
+mitre_T1547,mitre,T1547,2000,0,10,0.0,0.0,0.0,
+mitre_T1548,mitre,T1548,2000,0,10,0.0,0.0,0.0,
+mitre_T1557,mitre,T1557,2000,0,7,0.0,0.0,0.0,
+mitre_T1566,mitre,T1566,2000,0,7,0.0,0.0,0.0,
+mitre_T1571,mitre,T1571,2000,0,7,0.0,0.0,0.0,
+mitre_T1587,mitre,T1587,2000,0,11,0.0,0.0,0.0,
+mitre_T1589,mitre,T1589,2000,0,13,0.0,0.0,0.0,
+mitre_T1590,mitre,T1590,2000,2,12,0.08333333333333333,0.5,0.14285714285714285,0.5357142857142857
+mitre_T1592,mitre,T1592,2000,2,12,0.08333333333333333,0.5,0.14285714285714285,0.5344827586206896
+mitre_T1595,mitre,T1595,2000,112,112,1.0,1.0,1.0,0.9999999999999999

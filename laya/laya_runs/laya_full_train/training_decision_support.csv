@@ -1,0 +1,42 @@
+qid,positive_decisions,negative_decisions,total
+detection,43367,498396,541763
+tactic_Collection,1,3,4
+tactic_Command and Control,9,27,36
+tactic_Credential Access,4221,12663,16884
+tactic_Defense Evasion,4774,14322,19096
+tactic_Discovery,1107,3321,4428
+tactic_Execution,17,51,68
+tactic_Exfiltration,396,1188,1584
+tactic_Initial Access,3672,11016,14688
+tactic_Lateral Movement,16,48,64
+tactic_Persistence,4,12,16
+tactic_Privilege Escalation,4,12,16
+tactic_Reconnaissance,30411,91233,121644
+tactic_Resource Development,30,90,120
+mitre_T1016,14,42,56
+mitre_T1018,528,1584,2112
+mitre_T1046,568,1704,2272
+mitre_T1048,395,1185,1580
+mitre_T1059,3,9,12
+mitre_T1071,8,24,32
+mitre_T1078,4757,14271,19028
+mitre_T1110,4214,12642,16856
+mitre_T1112,2,6,8
+mitre_T1133,1,3,4
+mitre_T1136,2,6,8
+mitre_T1190,3670,11010,14680
+mitre_T1203,11,33,44
+mitre_T1204,3,9,12
+mitre_T1210,15,45,60
+mitre_T1505,1,3,4
+mitre_T1546,1,3,4
+mitre_T1547,3,9,12
+mitre_T1548,15,45,60
+mitre_T1557,1,3,4
+mitre_T1566,1,3,4
+mitre_T1571,1,3,4
+mitre_T1587,28,84,112
+mitre_T1589,37,111,148
+mitre_T1590,242,726,968
+mitre_T1592,243,729,972
+mitre_T1595,30086,90258,120344
