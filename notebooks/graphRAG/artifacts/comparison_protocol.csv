@@ -1,0 +1,7 @@
+model,scope,evaluated_edges,source,comparison_ready
+GraphSAGE,previously reported,,User-provided comparison figure,reported reference
+Qwen fine-tuning*,previously reported,,User-provided comparison figure,reported reference
+Laya fine-tuning†,previously reported,,User-provided comparison figure,reported reference
+Hierarchical Graph Transformer,previously reported,,User-provided comparison figure,reported reference
+Mistral Multi-LoRA†,previously reported,,User-provided comparison figure,reported reference
+GraphRAG Fast (Ollama: llama3.2:3b),full test,69161.0,/home/tbolt/Code/data298/GraphRAG/outputs/ollama_fast/llama3.2_3b/graphrag_arrays.npz,yes
