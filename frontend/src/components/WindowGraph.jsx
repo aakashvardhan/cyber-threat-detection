@@ -31,8 +31,11 @@ function otherGroups(ips, edges) {
   }
   return groups.sort((a, b) => b.leaves.length - a.leaves.length);
 }
-const COLORS = { relied: '#4CB3E6', attack: '#FF4040', normal: '#5F7A96', refused: '#F5B14C', muted: '#9AA9BC', text: '#E6EDF3', bg: '#0E1621', panel: '#1B2838', border: '#2A3B50' };
+const COLORS = { relied: '#4CB3E6', attack: '#FF4040', normal: '#5F7A96', answered: '#F5B14C', refused: '#8FA3B8', muted: '#9AA9BC', text: '#E6EDF3', bg: '#0E1621', panel: '#1B2838', border: '#2A3B50' };
 const MONO = 'ui-monospace, Menlo, Consolas, monospace';
+// Zeek connection outcomes (backend app/graph.py). "answered": the target replied (port open), then the connection was reset.
+const OUTCOME_TEXT = { no_reply: 'never answered', refused: 'refused', answered: 'answered, then reset', completed: 'completed', unknown: 'unknown' };
+const outcomeText = (o) => OUTCOME_TEXT[o] || String(o || 'unknown').replace('_', ' ');
 
 const lastOctets = (ip, n = 1) => '.' + ip.split('.').slice(-n).join('.');
 const ipKey = (ip) => ip.split('.').map((p) => p.padStart(3, '0')).join('.');
@@ -64,7 +67,7 @@ function summarize(g) {
   const twoHop = g.edges.filter((e) => e.in_two_hop);
   return {
     out, targets: [...targets], topPorts,
-    noReply: count('no_reply'), refused: count('refused'), completed: count('completed'),
+    noReply: count('no_reply'), refused: count('refused'), answered: count('answered'), completed: count('completed'),
     attempts: out.reduce((s, e) => s + e.connection_count, 0),
     sent: out.reduce((s, e) => s + e.orig_bytes, 0),
     flagged: twoHop.filter((e) => e.flagged).length, twoHop: twoHop.length,
@@ -79,9 +82,14 @@ function story(g, s) {
   const res = [];
   if (s.noReply) res.push(`${num(s.noReply)} never answered`);
   if (s.refused) res.push(`${num(s.refused)} refused`);
+  if (s.answered) res.push(`${num(s.answered)} answered and the connection was then reset`);
   if (s.completed) res.push(`${num(s.completed)} completed a connection`);
   if (res.length) parts.push(res.join(', ').replace(/, ([^,]*)$/, ' and $1') + '.');
-  if (s.targets.length >= 10 && s.completed === 0) parts.push('A scan pattern: many hosts tried, none answered properly.');
+  if (s.targets.length >= 10 && s.completed === 0) {
+    parts.push(s.answered
+      ? `A half-open scan pattern: many hosts probed and no data exchanged; the ${s.answered === 1 ? 'host that answered has' : `${num(s.answered)} hosts that answered have`} the port open.`
+      : 'A scan pattern: many hosts tried, none answered.');
+  }
   if (s.onward.length) {
     const e = s.onward[0];
     parts.push(`${s.onward.length === 1 ? 'One target' : `${s.onward.length} links from targets`}${s.onward.length === 1 ? `, ${e.source_ip},` : ''} then reached ${s.onward.length === 1 ? `${e.destination_ip} on port ${portLabel(e.port)}` : 'further hosts'}.`);
@@ -131,7 +139,7 @@ export default function WindowGraph({ inc, explained = null }) {
       <div className="graph-stats">
         <div><span>Hosts contacted</span><strong>{num(s.targets.length)}</strong></div>
         <div><span>Connection attempts</span><strong>{num(s.attempts)}</strong></div>
-        <div><span>Completed connections</span><strong>{num(s.completed)} of {num(s.out.length)} links</strong></div>
+        <div><span>Targets that answered</span><strong>{num(s.answered + s.completed)} of {num(s.out.length)} links</strong></div>
         <div><span>Data sent</span><strong>{bytes(s.sent)}</strong></div>
         <div><span>Flagged by the model</span><strong style={{ color: s.flagged ? COLORS.attack : undefined }}>{num(s.flagged)} of {plural(s.twoHop, 'link')}</strong></div>
       </div>
@@ -172,13 +180,13 @@ function SummaryFlow({ g, s }) {
         <text x={gridX + 20} y={gridY + 28} fill={COLORS.text} fontSize={14} fontWeight={600}>{plural(s.targets.length, 'target')}{s.prefix ? ` in ${s.prefix}` : ''}</text>
         {shown.map((e, i) => {
           const x = gridX + 20 + (i % cols) * (cell.w + cell.gx), y = gridY + 44 + Math.floor(i / cols) * (cell.h + cell.gy);
-          const refused = e.outcome === 'refused', done = e.outcome === 'completed', hi = onwardSrc.has(e.destination_ip);
+          const refused = e.outcome === 'refused', answered = e.outcome === 'answered', done = e.outcome === 'completed', hi = onwardSrc.has(e.destination_ip);
           return (
             <g key={e.destination_ip}>
-              <title>{`${e.destination_ip} · ${e.outcome.replace('_', ' ')} (${e.connection_state || '?'}) · ${e.connection_count} attempts · port ${e.port ?? '?'} · p ${prob(e.attack_probability)}`}</title>
-              <rect x={x} y={y} width={cell.w} height={cell.h} rx={6} fill={refused ? 'rgba(245,177,76,.16)' : done ? 'rgba(255,64,64,.16)' : 'none'}
-                stroke={hi ? COLORS.text : refused ? COLORS.refused : done ? COLORS.attack : COLORS.normal} strokeWidth={hi ? 2 : 1.2} strokeDasharray={refused || done || hi ? '' : '4 3'} />
-              <text x={x + cell.w / 2} y={y + 22} textAnchor="middle" fill={refused ? COLORS.refused : done ? COLORS.attack : COLORS.muted} fontSize={12} fontFamily={MONO}>{lastOctets(e.destination_ip, s.prefix.split('.x').length - 1 || 1)}</text>
+              <title>{`${e.destination_ip} · ${outcomeText(e.outcome)} (${e.connection_state || '?'}) · ${e.connection_count} attempts · port ${e.port ?? '?'} · p ${prob(e.attack_probability)}`}</title>
+              <rect x={x} y={y} width={cell.w} height={cell.h} rx={6} fill={answered ? 'rgba(245,177,76,.16)' : refused ? 'rgba(143,163,184,.16)' : done ? 'rgba(255,64,64,.16)' : 'none'}
+                stroke={hi ? COLORS.text : answered ? COLORS.answered : refused ? COLORS.refused : done ? COLORS.attack : COLORS.normal} strokeWidth={hi ? 2 : 1.2} strokeDasharray={answered || refused || done || hi ? '' : '4 3'} />
+              <text x={x + cell.w / 2} y={y + 22} textAnchor="middle" fill={answered ? COLORS.answered : refused ? COLORS.refused : done ? COLORS.attack : COLORS.muted} fontSize={12} fontFamily={MONO}>{lastOctets(e.destination_ip, s.prefix.split('.x').length - 1 || 1)}</text>
             </g>
           );
         })}
@@ -186,10 +194,11 @@ function SummaryFlow({ g, s }) {
         <g transform={`translate(${gridX + 20}, ${gridY + gridH - 26})`} fontSize={12} fill={COLORS.muted}>
           {[
             [s.noReply, 'never answered', { fill: 'none', stroke: COLORS.normal, strokeDasharray: '3 2' }],
-            [s.refused, 'refused', { fill: 'rgba(245,177,76,.16)', stroke: COLORS.refused }],
+            [s.refused, 'refused', { fill: 'rgba(143,163,184,.16)', stroke: COLORS.refused }],
+            [s.answered, 'answered, then reset (port open)', { fill: 'rgba(245,177,76,.16)', stroke: COLORS.answered }],
             [s.completed, 'completed', { fill: 'rgba(255,64,64,.16)', stroke: COLORS.attack }],
-          ].filter(([n]) => n > 0).map(([n, text, style], i) => (
-            <g key={text} transform={`translate(${i * 140}, 0)`}>
+          ].filter(([n]) => n > 0).map(([n, text, style], i, shownKeys) => (
+            <g key={text} transform={`translate(${shownKeys.slice(0, i).reduce((x, k) => x + 60 + k[1].length * 7, 0)}, 0)`}>
               <rect width={14} height={12} rx={3} {...style} /><text x={20} y={10}>{num(n)} {text}</text>
             </g>
           ))}
@@ -203,7 +212,7 @@ function SummaryFlow({ g, s }) {
               <rect x={boxX} y={outY - 36} width={200} height={72} rx={10} fill={COLORS.panel} stroke={COLORS.normal} />
               <text x={boxX + 100} y={outY - 6} textAnchor="middle" fill={COLORS.text} fontSize={15} fontFamily={MONO}>{firstOnward.destination_ip}</text>
               <text x={boxX + 100} y={outY + 18} textAnchor="middle" fill={COLORS.muted} fontSize={12}>{plural(firstOnward.connection_count, 'attempt')} · port {portLabel(firstOnward.port)}</text>
-              <text x={boxX - 14} y={outY - 10} textAnchor="end" fill={COLORS.refused} fontSize={12}>{lastOctets(firstOnward.source_ip)} reached further</text>
+              <text x={boxX - 14} y={outY - 10} textAnchor="end" fill={COLORS.answered} fontSize={12}>{lastOctets(firstOnward.source_ip)} reached further</text>
               {s.onward.length > 1 && <text x={boxX + 100} y={outY + 54} textAnchor="middle" fill={COLORS.muted} fontSize={12}>+{s.onward.length - 1} more onward links</text>}
             </g>
           );
@@ -309,9 +318,10 @@ function NetworkView({ g, scope, setScope, explained }) {
             const anchor = Math.cos(a) > 0.3 ? 'start' : Math.cos(a) < -0.3 ? 'end' : 'middle';
             return (
               <g key={n.ip}>
-                <title>{n.ip}{out ? ` · ${out.replace('_', ' ')}` : ''}</title>
+                <title>{n.ip}{out ? ` · ${outcomeText(out)}` : ''}</title>
                 {n.role === 'target'
-                  ? (out === 'refused' ? <circle cx={x} cy={y} r={8} fill={COLORS.refused} />
+                  ? (out === 'answered' ? <circle cx={x} cy={y} r={8} fill={COLORS.answered} />
+                    : out === 'refused' ? <circle cx={x} cy={y} r={8} fill={COLORS.refused} />
                     : out === 'completed' ? <circle cx={x} cy={y} r={8} fill={COLORS.attack} />
                     : <circle cx={x} cy={y} r={7} fill={COLORS.bg} stroke={COLORS.muted} strokeWidth={2} strokeDasharray="3 2" />)
                   : <circle cx={x} cy={y} r={n.role === 'second_hop' ? 8 : 6} fill={COLORS.normal} fillOpacity={n.role === 'other' ? 0.6 : 1} />}
@@ -336,7 +346,7 @@ function NetworkView({ g, scope, setScope, explained }) {
         {hover && (
           <div className="graph-tip" style={{ left: Math.min(hover.x + 14, hover.w - 300), top: hover.y + 14 }}>
             <div className="mono">{hover.edge.source_ip} → {hover.edge.destination_ip}</div>
-            <div>{plural(hover.edge.connection_count, 'connection')} · {hover.edge.outcome.replace('_', ' ')} ({hover.edge.connection_state || '?'})</div>
+            <div>{plural(hover.edge.connection_count, 'connection')} · {outcomeText(hover.edge.outcome)} ({hover.edge.connection_state || '?'})</div>
             <div>{hover.edge.service || 'unknown service'} · port {hover.edge.port ?? '?'} · {bytes(hover.edge.orig_bytes)} sent</div>
             <div>Attack probability <strong style={{ color: hover.edge.flagged ? COLORS.attack : undefined }}>{prob(hover.edge.attack_probability)}</strong> (threshold {g.threshold})</div>
           </div>
@@ -347,6 +357,7 @@ function NetworkView({ g, scope, setScope, explained }) {
         <strong>Hosts</strong>
         <span><svg width="16" height="16"><circle cx="8" cy="8" r="7" fill={COLORS.attack} /></svg>Source of the incident</span>
         <span><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="none" stroke={COLORS.muted} strokeWidth="2" strokeDasharray="3 2" /></svg>Target that never answered</span>
+        <span><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill={COLORS.answered} /></svg>Target that answered, then reset (port open)</span>
         <span><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill={COLORS.refused} /></svg>Target that refused</span>
         <span><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill={COLORS.attack} /></svg>Target that completed a connection</span>
         <span><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill={COLORS.normal} /></svg>One step further from the source</span>

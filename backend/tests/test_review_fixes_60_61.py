@@ -89,7 +89,7 @@ def test_a_failed_read_does_not_wipe_state_on_reset(make_settings, monkeypatch):
     app = create_app(make_settings())
     with TestClient(app, headers={"X-API-Key": API_KEY}) as client:
         incident_id = replay(client)[0]["incident_id"]
-        client.patch(f"/incidents/{incident_id}", json={"status": "closed"})
+        client.patch(f"/incidents/{incident_id}", json={"status": "closed", "correction": True, "reason": "test"})
         store = app.state.app_state.store
         monkeypatch.setattr(store.inner, "load_all", lambda model: (_ for _ in ()).throw(ConnectionError("down")))
         replay(client)                                                   # Reset while the database is down
@@ -175,7 +175,7 @@ def test_edit_and_reset_do_not_interleave(make_settings):
         controller_lock = app.state.app_state.controller.lock
         controller_lock.acquire()                                        # a Reset is in progress
         done = threading.Event()
-        threading.Thread(target=lambda: (client.patch(f"/incidents/{incident_id}", json={"status": "closed"}),
+        threading.Thread(target=lambda: (client.patch(f"/incidents/{incident_id}", json={"status": "closed", "correction": True, "reason": "test"}),
                                          done.set()), daemon=True).start()
         assert not done.wait(0.3)                                        # the edit waits for the Reset
         controller_lock.release()

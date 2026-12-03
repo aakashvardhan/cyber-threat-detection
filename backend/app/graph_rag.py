@@ -41,12 +41,27 @@ def _names(sub: Subgraph, ids: list[str]) -> str:
     return ", ".join(sub.nodes[i]["name"] for i in ids if i in sub.nodes)
 
 
+RECENT_REPORT_BONUS = 0.3     # a report added on the Knowledge base page is preferred over older CTI-HAL text
+
 class GraphRetriever:
     def __init__(self, graph: AttackGraph, store, kb: KnowledgeBase, reranker=None):
         self.graph = graph            # in-memory copy (for the knowledge-base stats and the communities)
         self.store = store            # NetworkXStore or Neo4jStore: where retrieval queries run
         self.kb = kb
         self.reranker = reranker      # optional cross-encoder for the text evidence (app.rerank)
+
+    # ------------------------------------------------------------------ reports added while running
+    def add_reports(self, chunks: list[dict]) -> None:
+        """Add a report's chunks to the graph (in memory and in the query store) as Report -DESCRIBES-> Technique."""
+        before_nodes, before_edges = set(self.graph.nodes), len(self.graph.edges)
+        self.graph.add_reports(chunks)
+        nodes = [self.graph.nodes[n] for n in self.graph.nodes if n not in before_nodes]
+        self.store.add(nodes, self.graph.edges[before_edges:])
+
+    def remove_report(self, report_id: str) -> None:
+        self.graph.nodes.pop(report_id, None)
+        self.graph.edges = [e for e in self.graph.edges if report_id not in (e[0], e[2])]
+        self.store.remove(report_id)
 
     # ------------------------------------------------------------------ retrieval
     def retrieve(self, technique_id: str | None, tactic: str | None, query: str, top_k: int = 5,
@@ -205,10 +220,13 @@ class GraphRetriever:
         for r, props in sub.into(parent, "DESCRIBES"):           # CTI-HAL spans on the report -> technique edges
             about = {g for g, _ in sub.out(r, "ABOUT")}
             for chunk in props.get("chunks", [])[:4]:
-                texts.append((0.5 * bool(about & top_actors) + rank.get(r, 0) * 10 + _overlap(q, chunk["text"]),
+                fresh = RECENT_REPORT_BONUS if sub.nodes[r].get("uploaded") else 0.0   # newer intel first
+                texts.append((0.5 * bool(about & top_actors) + rank.get(r, 0) * 10 + _overlap(q, chunk["text"]) + fresh,
                               {"source": "cti", "level": "technique", "ref": sub.nodes[r]["name"][:60],
                                "title": " ".join(x for x in [sub.nodes[r].get("apt_group"), sub.nodes[r]["name"]] if x),
-                               "text": chunk["text"], "url": sub.nodes[r].get("url")}, [r, *about]))
+                               "text": chunk["text"], "url": sub.nodes[r].get("url"),
+                               **({"origin": sub.nodes[r]["origin"]} if sub.nodes[r].get("uploaded") and sub.nodes[r].get("origin") else {})},
+                              [r, *about]))
         texts.sort(key=lambda x: -x[0])
         rerank_trace = None
         if self.reranker is not None and len(texts) > 1:

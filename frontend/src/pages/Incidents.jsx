@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ReplayStrip } from '../components/ReplayBar.jsx';
 import { ErrorNote, SeverityChip, StatusDot } from '../components/badges.jsx';
+import Modal from '../components/Modal.jsx';
 import { WarnTriangle } from '../components/icons.jsx';
 import { api } from '../api/client.js';
 import { useReplay } from '../state/ReplayContext.jsx';
@@ -14,6 +15,7 @@ const EMPTY_FILTERS = { severity: 'all', technique: 'all', tactic: 'all', minPro
 export default function Incidents() {
   const { incidents, seenIds, markAllSeen, refresh, error, clearError } = useReplay();
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const [tab, setTab] = useState('new');
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [open, setOpen] = useState(null);
@@ -57,11 +59,18 @@ export default function Incidents() {
   const toggleSel = (id) => setSelected((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const allOnPage = pageRows.length > 0 && pageRows.every((r) => selected.has(r.incident_id));
 
-  async function bulk(status) {
+  const [dismissing, setDismissing] = useState(false);
+  const [reason, setReason] = useState('');
+  const statusOf = useMemo(() => Object.fromEntries(incidents.map((i) => [i.incident_id, i.status])), [incidents]);
+  // Confirm applies to new incidents, Dismiss to open ones; the others keep their status (the workflow would refuse)
+  async function bulk(status, extra = {}) {
     setSaving(true);
     setActionError(null);
     try {
-      for (const id of selected) await api.updateIncident(id, { status });
+      const fits = (id) => (status === 'dismissed' ? ['new', 'confirmed', 'investigating'] : ['new']).includes(statusOf[id]);
+      const ids = [...selected].filter(fits);
+      for (const id of ids) await api.updateIncident(id, { status, ...extra });
+      if (ids.length < selected.size) setActionError(`${selected.size - ids.length} of the selected incidents were skipped: ${status === 'dismissed' ? 'only open incidents can be dismissed' : 'only new incidents can be confirmed'}.`);
       setSelected(new Set());
       await refresh();
     } catch (e) {
@@ -162,8 +171,10 @@ export default function Incidents() {
               <input type="checkbox" checked={allOnPage} disabled={!pageRows.length}
                 onChange={() => setSelected(allOnPage ? new Set() : new Set(pageRows.map((r) => r.incident_id)))} />Select all
             </label>
-            <button className="btn btn-sm" disabled={!selected.size || saving} onClick={() => bulk('confirmed')}>Confirm selected</button>
-            <button className="btn btn-sm" disabled={!selected.size || saving} onClick={() => bulk('dismissed')}>Dismiss selected</button>
+            <button className="btn btn-sm" disabled={!selected.size || saving} onClick={() => bulk('investigating')}>Confirm selected</button>
+            <button className="btn btn-sm" disabled={!selected.size || saving} onClick={() => { setReason(''); setDismissing(true); }}>Dismiss selected…</button>
+            <button className="btn btn-sm" disabled={!selected.size} title="Open the Reports page with these incidents chosen"
+              onClick={() => navigate(`/reports?type=${selected.size > 20 ? 'summary' : 'incident'}&ids=${[...selected].slice(0, 500).join(',')}`)}>Report on selected</button>
             <span className="small muted" style={{ marginLeft: 'auto' }}>Sorted by {rated ? 'severity, then ' : ''}attack probability</span>
           </div>
           <div className="table-scroll">
@@ -223,6 +234,18 @@ export default function Incidents() {
           </div>
         </section>
       </div>
+      {dismissing && (
+        <Modal title={`Dismiss ${plural(selected.size, 'incident')} as false positives`} onClose={() => setDismissing(false)}
+          footer={<><button className="btn" onClick={() => setDismissing(false)}>Cancel</button>
+            <button className="btn btn-primary" disabled={!reason || saving} onClick={async () => { setDismissing(false); await bulk('dismissed', { reason }); }}>Dismiss</button></>}>
+          <fieldset className="dialog-field">
+            <legend className="small muted">Why are they not attacks?</legend>
+            {['Known benign activity', 'Authorized test', 'Duplicate'].map((r) => (
+              <label key={r} className="check-row"><input type="radio" name="bulk-reason" checked={reason === r} onChange={() => setReason(r)} />{r}</label>
+            ))}
+          </fieldset>
+        </Modal>
+      )}
     </>
   );
 }

@@ -4,13 +4,15 @@ import ReplayBar from '../components/ReplayBar.jsx';
 import { ErrorNote, SeverityChip } from '../components/badges.jsx';
 import { SearchIcon, WarnTriangle } from '../components/icons.jsx';
 import { useReplay } from '../state/ReplayContext.jsx';
+import { Bump, useFlash } from '../components/Motion.jsx';
 import { dateTime, hhmm, num, pct, plural, sameDay, shortDate } from '../utils/format.js';
-import { byPriority, hasSeverity, isOpen, isUrgent, URGENT_PROBABILITY, techniqueOf } from '../utils/incidents.js';
+import { byPriority, hasSeverity, isOpen, isUrgent, urgentProbability, techniqueOf } from '../utils/incidents.js';
 
 const RECENT_MS = 6 * 3600 * 1000; // the Traffic panel shows the 6 hours before the replay clock
 
 export default function Overview() {
-  const { data, incidents, error, refresh, clearError } = useReplay();
+  // in review mode the Overview shows the state as of the chosen window (viewData / viewIncidents)
+  const { viewData: data, viewIncidents: incidents, error, refresh, clearError, alert, asOf } = useReplay();
   const navigate = useNavigate();
   const [ip, setIp] = useState('');
 
@@ -68,15 +70,15 @@ export default function Overview() {
         <section className="panel kpis" aria-label="Key numbers">
           <Link to="/incidents" className="kpi">
             <span className="kpi-label">Awaiting review</span>
-            <span className="kpi-value">{num(stats.awaiting.length)}</span>
+            <Bump value={stats.awaiting.length} className="kpi-value">{num(stats.awaiting.length)}</Bump>
             <span className="kpi-sub" style={{ color: 'var(--accent)' }}>Incidents not yet triaged</span>
           </Link>
           <div className="kpi">
-            <span className="kpi-label">{stats.rated ? 'High severity, unresolved' : `High-confidence incidents (p ≥ ${URGENT_PROBABILITY.toFixed(2)})`}</span>
-            <span className="kpi-value" style={{ color: 'var(--sev-high)' }}>
+            <span className="kpi-label">{stats.rated ? 'High severity, unresolved' : `High-confidence incidents (p ≥ ${urgentProbability().toFixed(2)})`}</span>
+            <Bump value={stats.urgent.length} className="kpi-value" style={{ color: 'var(--sev-high)' }}>
               {stats.urgent.length > 0 && <WarnTriangle size={26} />}
               {num(stats.urgent.length)}
-            </span>
+            </Bump>
             {stats.rated ? (
               <span className="kpi-sub" style={{ color: stats.urgent.length ? 'var(--sev-high)' : 'var(--muted)', fontWeight: 500 }}>
                 {stats.urgent.length ? 'Review these first' : 'Nothing urgent right now'}
@@ -87,7 +89,7 @@ export default function Overview() {
           </div>
           <div className="kpi">
             <span className="kpi-label"><span className="dot" style={{ background: 'var(--sev-medium)' }} />Flagged as attack</span>
-            <span className="kpi-value" style={{ color: 'var(--sev-medium)' }}>{num(stats.attack)}</span>
+            <Bump value={stats.attack} className="kpi-value" style={{ color: 'var(--sev-medium)' }}>{num(stats.attack)}</Bump>
             <span className="kpi-sub muted">
               {stats.events ? pct(stats.attack / stats.events) : '—'} of edges, in {plural(incidents.length, 'incident')}
               {data?.threshold != null && ` · model threshold ${Number(data.threshold).toFixed(2)}`}
@@ -127,7 +129,7 @@ export default function Overview() {
           </section>
 
           <div style={{ flex: '2 1 380px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
-            <TrafficPanel windows={stats.recent} clock={data?.replay?.window_start} />
+            <TrafficPanel windows={stats.recent} clock={data?.replay?.window_start} alertKey={asOf ? null : alert?.key} />
             <section className="panel">
               <div className="panel-head"><h2>Unresolved incidents by technique</h2></div>
               <div className="panel-body tech-list">
@@ -159,8 +161,10 @@ function flaggedFill(w) {
 }
 const SLOTS = RECENT_MS / SLOT_MS;   // 72 five-minute slots in 6 hours
 
-function TrafficPanel({ windows, clock }) {
+function TrafficPanel({ windows, clock, alertKey }) {
   const [hover, setHover] = useState(null);
+  const flash = useFlash(alertKey);
+
   const t = useMemo(() => {
     if (!clock || !windows.length) return null;
     const end = new Date(clock).getTime();
@@ -206,11 +210,13 @@ function TrafficPanel({ windows, clock }) {
   );
 
   return (
-    <section className="panel">
+    <section className={`panel${flash ? ' is-alert' : ''}`}>
       <div className="panel-head"><h2>Traffic</h2><span className="small muted">Last 6 hours, per 5-minute window</span></div>
       <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, position: 'relative' }}>
         {!t ? <p className="muted">No windows processed yet.</p> : (
           <>
+            <div className="lanes-clip">
+            <div className="lanes-flow">
             <div className="lane">
               <span className="lane-head small"><span className="muted">Normal</span>{t.avgN > 0 && <span className="mono small muted">about {num(t.avgN)} {t.avgN === 1 ? 'edge' : 'edges'} per window</span>}</span>
               {t.slots.some((x) => x.w && x.w.events > x.w.attack_edges)
@@ -221,7 +227,7 @@ function TrafficPanel({ windows, clock }) {
               <span className="lane-head small">
                 <span className="lane-key">
                   <span style={{ color: 'var(--sev-medium)' }}><i className="key" style={{ background: 'var(--sev-medium)' }} />Flagged as attack</span>
-                  <span style={{ color: 'var(--sev-high)' }}><i className="key" style={{ background: 'var(--sev-high)' }} />of which p ≥ {URGENT_PROBABILITY.toFixed(2)}</span>
+                  <span style={{ color: 'var(--sev-high)' }}><i className="key" style={{ background: 'var(--sev-high)' }} />of which p ≥ {urgentProbability().toFixed(2)}</span>
                 </span>
                 {t.anyFlagged && <span className="mono small muted">peak {num(t.maxA)} {t.maxA === 1 ? 'edge' : 'edges'} per window</span>}
               </span>
@@ -229,18 +235,18 @@ function TrafficPanel({ windows, clock }) {
                 ? lane((w) => w.attack_edges, t.maxA, flaggedFill, 84)
                 : <p className="small muted" style={{ margin: 0, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>No edges flagged in these 6 hours.</p>}
             </div>
+            </div>
+            </div>
             <div className="mono small muted" style={{ display: 'flex', justifyContent: 'space-between' }}>
               {[0, 24, 48, SLOTS - 1].map((i) => <span key={i}>{label(t.slots[i].time)}</span>)}
             </div>
             <div className="traffic-readout small" aria-live="polite">
               {hover
-                ? <><span className="mono">{dateTime(new Date(hover.time).toISOString())}</span> · Normal <strong>{num(hover.w.events - hover.w.attack_edges)}</strong> · Flagged <strong style={{ color: 'var(--sev-medium)' }}>{num(hover.w.attack_edges)}</strong> edges{hover.w.high_confidence_edges != null && hover.w.attack_edges > 0 && <>, <strong style={{ color: 'var(--sev-high)' }}>{num(hover.w.high_confidence_edges)}</strong> with p ≥ {URGENT_PROBABILITY.toFixed(2)}</>}</>
+                ? <><span className="mono">{dateTime(new Date(hover.time).toISOString())}</span> · Normal <strong>{num(hover.w.events - hover.w.attack_edges)}</strong> · Flagged <strong style={{ color: 'var(--sev-medium)' }}>{num(hover.w.attack_edges)}</strong> edges{hover.w.high_confidence_edges != null && hover.w.attack_edges > 0 && <>, <strong style={{ color: 'var(--sev-high)' }}>{num(hover.w.high_confidence_edges)}</strong> with p ≥ {urgentProbability().toFixed(2)}</>}</>
                 : <span className="muted">Hover a bar to see that window.</span>}
             </div>
-            <p className="small muted">
-              Each row has its own scale, because normal traffic is much larger than flagged traffic.
-              The red part of a flagged bar is the edges the model is at least {Math.round(URGENT_PROBABILITY * 100)}% sure of, the same level as High-confidence incidents.
-              {t.missing > 0 && ' Shaded gaps are 5-minute windows with no recorded traffic in the test split, or not processed yet.'}
+            <p className="small muted" style={{ margin: 0 }} title={`Each row has its own scale. Red: edges at p ≥ ${urgentProbability().toFixed(2)}.${t.missing > 0 ? ' Shaded: no recorded traffic.' : ''}`}>
+              Rows use their own scale{t.missing > 0 ? ' · shaded: no traffic recorded' : ''}.
             </p>
           </>
         )}

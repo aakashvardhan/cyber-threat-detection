@@ -161,7 +161,8 @@ class KnowledgeBase:
                              "ref": meta.get("source_attack_id") or meta.get("cve_id") or meta.get("technique_id") or chunk.get("id"),
                              "title": meta.get("source_name") or meta.get("product") or meta.get("cve_id") or source.upper(),
                              "text": _first_sentences(chunk.get("text", "")), "score": round(score, 3),
-                             "url": meta.get("url")})
+                             "url": meta.get("url"),
+                             **({"origin": meta["origin"]} if meta.get("uploaded") and meta.get("origin") else {})})
             return len(candidates), hits
 
         fallback = False
@@ -283,11 +284,15 @@ class KnowledgeBase:
                 "counts": self.chunk_counts(tid), "items": items}
 
     # ----- /metrics knowledge_base block -----
+    def mitigation_links(self) -> int:
+        """Technique-mitigation pairs over all techniques and sub-techniques (the catalog lists parents only)."""
+        return sum(len(v) for v in self.mitigations.values())
+
     def stats(self, techniques_of_interest: list[str]) -> dict:
         if self.vector is not None:
             counts = self.vector.counts
             sources = [{"source": "mitre", "items": len(self.techniques), "chunks": len(self.techniques),
-                        "techniques_linked": len(self.techniques)}]
+                        "techniques_linked": len(self.techniques), "links": self.mitigation_links()}]
             for source, col in (("procedure", "procedures"), ("cti", "cti"), ("cve", "cve")):
                 n = self.vector.cols[col].count() if col in self.vector.cols else 0
                 sources.append({"source": source, "items": n, "chunks": n, "techniques_linked": len(counts.get(col, {}))})
@@ -297,7 +302,7 @@ class KnowledgeBase:
                 coverage.append({"technique_id": tid, "technique_level_chunks": n, "tactic_only": n == 0})
             return {"embedding_model": self.vector.model_name, "sources": sources, "coverage": coverage}
         sources = [{"source": "mitre", "items": len(self.techniques), "chunks": len(self.techniques),
-                    "techniques_linked": len(self.techniques)}]
+                    "techniques_linked": len(self.techniques), "links": self.mitigation_links()}]
         for source in ("procedure", "cti", "cve"):
             chunks = self.chunks.get(source, [])
             sources.append({"source": source, "items": len(chunks), "chunks": len(chunks),

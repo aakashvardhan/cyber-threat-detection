@@ -259,8 +259,9 @@ The console replays recorded Zeek traffic window by window, runs the live detect
 
 - Live detection with GraphSAGE or HGT, switchable at runtime. Play, pause, step, or jump through the replay at 1 to 4 windows per second.
 - An incident queue with filters, a status workflow, notes, applied mitigations, and CSV export.
-- An incident page with the cited explanation, evidence and retrieval trace, behaviour check, GNNExplainer view of the top edge, the window graph, and a Research tab showing all five models' predictions.
-- An Evaluation page with comparison tables and RAG ablations, and a Knowledge base page listing every ATT&CK technique with its evidence.
+- An incident page in three tabs: Attack and explanation (the window graph, the cited explanation and evidence, the knowledge graph, the edges), Model analysis (GNNExplainer, technique candidates, behaviour check, and how the other models judged it) and Response, which opens once the analyst confirms the attack. The response workflow is enforced by the API: mitigations (recommended or the analyst's own) and a note before Contained, a conclusion to close, a reason to dismiss. Closing writes a final report with charts, offered as a PDF download. Follow-up questions go to a chat drawer beside the page.
+- Accounts: a login page, a Users page for admins (add, reset with a temporary password, disable; analyst or admin role), and a My account page where everyone changes their password. Only salted scrypt hashes are stored.
+- A Models page (choose the live model, compare all six on the full test split, set the alert level) and a Knowledge base page listing every ATT&CK technique with its evidence, the graph's source map and the RAG evaluation.
 
 **How it's built**
 

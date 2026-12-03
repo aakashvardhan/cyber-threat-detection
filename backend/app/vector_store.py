@@ -94,7 +94,7 @@ class VectorStore:
     @classmethod
     def load(cls, knowledge_dir: Path | None, chroma_dir: Path, model: str, stix_path: Path | None = None,
              technique_docs: dict | None = None, host: str | None = None, port: int = 8000,
-             wait_s: float = 0.0) -> "VectorStore | None":
+             wait_s: float = 0.0, extra: dict[str, list[dict]] | None = None) -> "VectorStore | None":
         try:
             import chromadb
             from sentence_transformers import SentenceTransformer
@@ -120,6 +120,9 @@ class VectorStore:
                 sources[name] = read_jsonl(kdir / filename)
         if not sources.get("procedures") and stix_path is not None and Path(stix_path).exists():
             sources["procedures"] = procedures_from_stix(stix_path)
+        for name, chunks in (extra or {}).items():       # reports added on the Knowledge base page (app/library.py)
+            if chunks:
+                sources[name] = [*sources.get(name, []), *chunks]
         if technique_docs:
             sources["techniques"] = [{"id": t, "text": f"{d['name']}. {d['text'][:1500]} {d['network_text'][:1500]}",
                                       "metadata": {"technique_ids": [t], "name": d["name"]}} for t, d in technique_docs.items()]
@@ -192,10 +195,30 @@ class VectorStore:
         col = self.cols.get(collection)
         if col is None or k <= 0:
             return []
-        res = col.query(query_embeddings=self.embed([query]), n_results=k, where=where, where_document=where_document)
-        hits = [{"id": i, "text": d, "score": round(1 - dist, 3), "metadata": m or {}}
-                for i, d, dist, m in zip(res["ids"][0], res["documents"][0], res["distances"][0], res["metadatas"][0])]
+        vec = self.embed([query])
+        try:
+            res = col.query(query_embeddings=vec, n_results=k, where=where, where_document=where_document)
+            hits = [{"id": i, "text": d, "score": round(1 - dist, 3), "metadata": m or {}}
+                    for i, d, dist, m in zip(res["ids"][0], res["documents"][0], res["distances"][0], res["metadatas"][0])]
+        except Exception as exc:  # noqa: BLE001 - some chromadb builds fail filtered queries that match few items
+            log.warning("Chroma query on '%s' failed (%s: %s); scoring the filtered items directly",
+                        collection, type(exc).__name__, exc)
+            hits = self._brute_force(col, vec, k, where, where_document)
         return [h for h in hits if min_score is None or h["score"] >= min_score]
+
+    @staticmethod
+    def _brute_force(col, vec, k: int, where, where_document) -> list[dict]:
+        """Cosine similarity over the items that match the filter (same scores as the cosine index)."""
+        import numpy as np
+        got = col.get(where=where, where_document=where_document, include=["embeddings", "documents", "metadatas"])
+        if not got["ids"]:
+            return []
+        m = np.asarray(got["embeddings"], dtype=np.float32)
+        q = np.asarray(vec[0], dtype=np.float32)
+        sims = (m @ q) / (np.linalg.norm(m, axis=1) * (np.linalg.norm(q) or 1.0) + 1e-12)
+        order = np.argsort(-sims)[:k]
+        return [{"id": got["ids"][i], "text": got["documents"][i], "score": round(float(sims[i]), 3),
+                 "metadata": got["metadatas"][i] or {}} for i in order]
 
     def searched(self, collection: str, technique_ids: list[str]) -> int:
         counts = self.counts.get(collection, Counter())
@@ -262,6 +285,7 @@ class VectorStore:
                 "title": (m.get("cve_id") or m.get("source_name") or
                           " ".join(x for x in [m.get("apt_group"), m.get("report")] if x) or h["source"].upper()),
                 "text": re.sub(r"\s+", " ", h["text"]).strip()[:400], "score": h["score"], "url": m.get("url") or None,
+                **({"origin": m["origin"]} if m.get("uploaded") and m.get("origin") else {}),
             })
         return {"evidence": evidence, "sources": sources, "query": query, "cve_query": cve_query,
                 "fallback_to_tactic": fallback}

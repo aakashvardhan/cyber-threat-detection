@@ -21,6 +21,28 @@ server {
         client_max_body_size 64k;
     }
 
+    # adding a threat report (Knowledge base page) sends the file as base64 in JSON: allow up to 15 MB files
+    location = /api/knowledge-base/documents {
+        proxy_pass ${BACKEND_URL}/knowledge-base/documents;
+        proxy_set_header X-API-Key "${API_KEY}";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;            # embedding a long report takes a while on CPU
+        client_max_body_size 21m;
+    }
+
+    # "Sync now" reads the CISA feed and the new advisories
+    location = /api/knowledge-base/sync {
+        proxy_pass ${BACKEND_URL}/knowledge-base/sync;
+        proxy_set_header X-API-Key "${API_KEY}";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+        client_max_body_size 64k;
+    }
+
     # container health check (no login, no backend call)
     location = /healthz {
         auth_basic off;

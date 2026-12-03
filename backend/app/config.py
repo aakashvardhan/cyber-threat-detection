@@ -9,6 +9,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+CISA_FEED = "https://www.cisa.gov/cybersecurity-advisories/cybersecurity-advisories.xml"   # CISA joint advisories (RSS)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEMO_DATA = REPO_ROOT / "demo" / "2026-10-06_meeting" / "app" / "data"
 BUNDLED_DATA = Path(__file__).resolve().parent / "data"
@@ -111,6 +113,16 @@ class Settings:
     # behaviour
     incident_gap_minutes: int = 30
     related_window_minutes: int = 60
+    report_wait_s: float = 25.0             # how long a report waits for an explanation still being generated
+    # Login: CONSOLE_USERS="name:password,name2:password2". from_env() requires it unless LOGIN=off;
+    # Settings built directly (tests) with no users have no login page.
+    console_users: dict = field(default_factory=dict)
+    session_secret: str | None = None       # signs the session cookie; defaults to one derived from API_KEY
+    session_hours: float = 12.0
+    live_speed: int = 300                  # live feed speed, a multiple of real time (1, 60, 300 or 1200)
+    live_autostart: bool = False           # start the live feed when the backend starts
+    kb_sync_feeds: list = field(default_factory=list)   # RSS feeds of threat advisories for the knowledge base
+    kb_sync_hours: float = 0.0             # how often to read them; 0 = only with "Sync now"
     retrieval_top_k: int = 5
     retrieval_min_score: float = 0.05
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173", "http://localhost:3000"])
@@ -135,7 +147,7 @@ class Settings:
             api_key = _env("LLM_API_KEY")
 
         threshold = _env("THRESHOLD")
-        return cls(
+        settings = cls(
             api_key=_required_api_key(),
             data_dir=data_dir,
             replay_file=path("REPLAY_FILE", data_dir / "test_edges.parquet",
@@ -188,4 +200,40 @@ class Settings:
             retrieval_top_k=int(_env("RETRIEVAL_TOP_K", "5")),
             retrieval_min_score=float(_env("RETRIEVAL_MIN_SCORE", "0.05")),
             cors_origins=[o.strip() for o in _env("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",") if o.strip()],
+            report_wait_s=float(_env("REPORT_WAIT_S", "25")),
+            console_users=parse_users(_env("CONSOLE_USERS", "")),
+            session_secret=_env("SESSION_SECRET", "") or None,
+            session_hours=float(_env("SESSION_HOURS", "12")),
+            live_speed=int(_env("LIVE_SPEED", "300")),
+            live_autostart=_env("LIVE_AUTOSTART", "false").strip().lower() in ("1", "true", "yes", "on"),
+            kb_sync_feeds=[f.strip() for f in _env("KB_SYNC_FEEDS", CISA_FEED).split(",") if f.strip()],
+            kb_sync_hours=float(_env("KB_SYNC_HOURS", "6")),
         )
+        # The login page is on by default: the console must name its users, unless LOGIN=off (local development, e2e)
+        login = _env("LOGIN", "on").strip().lower()
+        if login not in ("on", "off"):
+            raise ValueError(f"LOGIN must be on or off, got {login!r}")
+        if login == "off":
+            settings.console_users = {}
+        elif not settings.console_users:
+            raise ValueError("The login page is on: set CONSOLE_USERS=name:password,name2:password2 "
+                             "(passwords of 8+ characters) in backend/.env or the compose .env, or LOGIN=off to run without it.")
+        return settings
+
+
+def parse_users(text: str) -> dict[str, str]:
+    """CONSOLE_USERS="alice:scrypt:<salt>:<hash>,bob:..." -> {"alice": "scrypt:...", ...} (hashes from
+    scripts/make_users.py), or plain "alice:pw1" for local development. A password may contain ':'; names may not
+    be empty, and a password must have at least 8 characters (the same rule as API_KEY)."""
+    users: dict[str, str] = {}
+    for item in (text or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, password = item.partition(":")
+        name = name.strip()
+        if not sep or not name or len(password) < 8:
+            raise ValueError("CONSOLE_USERS must look like name:password,name2:password2 "
+                             "(passwords of at least 8 characters)")
+        users[name] = password
+    return users

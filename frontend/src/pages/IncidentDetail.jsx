@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { evidenceLabel } from '../utils/evidence.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { ErrorNote, SeverityChip } from '../components/badges.jsx';
@@ -6,41 +7,66 @@ import EvidenceFunnel from '../components/EvidenceFunnel.jsx';
 import WindowGraph from '../components/WindowGraph.jsx';
 import KnowledgeGraph from '../components/KnowledgeGraph.jsx';
 import IncidentChat from '../components/IncidentChat.jsx';
+import Modal from '../components/Modal.jsx';
 import { WarnTriangle } from '../components/icons.jsx';
+import { fullName } from '../models/catalog.jsx';
 import { useReplay } from '../state/ReplayContext.jsx';
+import { downloadPdf, ReportDocument } from './ReportView.jsx';
 import { bytes, dateTime, hhmm, num, pct, plural, prob, service, shortDate, timeSpan } from '../utils/format.js';
-import { byPriority, NEXT_ACTION, REOPEN_TO, STATUSES, STATUS_LABEL, WORKFLOW, techniqueOf } from '../utils/incidents.js';
+import { byPriority, STATUSES, STATUS_LABEL, techniqueOf } from '../utils/incidents.js';
+
+// Incident detail. Three tabs: Attack and explanation (what happened and why it was flagged), Model analysis (the
+// live model's own reasoning, then the other models) and Response, which opens once the analyst confirms the
+// attack. The response workflow (app/workflow.py on the backend): confirm -> choose mitigations and describe what
+// was done -> contained -> close with a conclusion, which writes the final report.
 
 const POLL_MS = 2000;
 const EDGE_PAGE = 10;
 const SOURCE_LABEL = { mitre: 'MITRE', graph: 'Knowledge graph', procedure: 'Procedure', cti: 'CTI-HAL', cve: 'CVE' };
 const LEVEL_LABEL = { tactic: 'Tactic fallback', procedure: 'Procedure', path: 'Relations', community: 'Community', history: 'Log context' };
-const TABS = [['triage', 'Triage'], ['response', 'Response'], ['research', 'Research']];
+const TABS = [['attack', 'Attack and explanation'], ['model', 'Model analysis'], ['response', 'Response']];
+const OLD_TAB = { triage: 'attack', research: 'model' };
+const DISMISS_REASONS = ['Known benign activity', 'Authorized test', 'Duplicate', 'Other'];
+const STAGES = [['triage', 'Triage', ['new']], ['response', 'Response', ['confirmed', 'investigating']],
+  ['contained', 'Contained', ['contained']], ['closed', 'Closed', ['closed']]];
+const RESPONSE_OPEN = (s) => !['new', 'dismissed'].includes(s);
+
+/** A note the analyst wrote while responding (step 2 of the response). */
+const responseNotes = (inc) => (inc.activity || []).filter((a) => a.note && !a.report_id && ['confirmed', 'investigating'].includes(a.status));
 
 export default function IncidentDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { data: replayData, incidents, refresh: refreshList } = useReplay();
+  const { data: replayData, incidents, refresh: refreshList, notify } = useReplay();
   const primaryModel = replayData?.primary_model ?? 'GraphSAGE';
   const [inc, setInc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [actionError, setActionError] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [reporting, setReporting] = useState(false);
+  const [dialog, setDialog] = useState(null);           // 'dismiss' | 'close' | 'correct'
+  const [chatOpen, setChatOpen] = useState(false);
+  const [asked, setAsked] = useState(0);
+  const mx = useModelExplanation(id, inc?.edge_count);
   // The tab lives in the URL, so a refresh or a shared link opens the same tab.
   const [params, setParams] = useSearchParams();
-  const tab = TABS.some(([k]) => k === params.get('tab')) ? params.get('tab') : 'triage';
-  const setTab = (k) => setParams(k === 'triage' ? {} : { tab: k }, { replace: true });
+  const raw = OLD_TAB[params.get('tab')] ?? params.get('tab');
+  const tab = TABS.some(([k]) => k === raw) ? raw : 'attack';
+  const setTab = (k) => setParams(k === 'attack' ? {} : { tab: k }, { replace: true });
 
   const load = useCallback(async (opts) => {
     try {
-      setInc(await api.getIncident(id, opts));
+      const next = await api.getIncident(id, opts);
+      setInc(next);
       setLoadError(null);
+      return next;
     } catch (e) {
       setLoadError(e.status === 404 ? `${id} doesn't exist. The backend may have restarted, which clears incidents.` : e.message);
+      return null;
     }
   }, [id]);
 
-  useEffect(() => { setInc(null); load(); }, [load]);
+  useEffect(() => { setInc(null); setDialog(null); load(); }, [load]);
 
   // The explanation is written in the background; poll until it is ready.
   useEffect(() => {
@@ -48,6 +74,22 @@ export default function IncidentDetail() {
     const t = setTimeout(load, POLL_MS);
     return () => clearTimeout(t);
   }, [inc, load]);
+
+  // A final report still being written after its dialog was closed: say so in the corner when it is ready.
+  const waiting = inc?.status === 'closed' && !inc.final_report_id && dialog !== 'close';
+  useEffect(() => {
+    if (!waiting) return undefined;
+    let alive = true, timer;
+    const poll = () => api.finalReport(id).then((r) => {
+      if (!alive) return;
+      if (r.status === 'ready') {
+        notify(`Final report ${r.report_id} is ready`, { to: `/reports/${r.report_id}`, action: 'Download' });
+        load();
+      } else if (r.status === 'writing') timer = setTimeout(poll, 1500);
+    }).catch(() => {});
+    poll();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [waiting, id, load, notify]);
 
   // Previous / next in the same order as the incident list.
   const order = useMemo(() => [...incidents].sort(byPriority).map((i) => i.incident_id), [incidents]);
@@ -59,8 +101,10 @@ export default function IncidentDetail() {
     try {
       await api.updateIncident(id, change);
       await Promise.all([load(), refreshList()]);
+      return true;
     } catch (e) {
       setActionError(e.message);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -71,15 +115,26 @@ export default function IncidentDetail() {
   }
   if (!inc) return <div className="page"><Breadcrumb id={id} /><p className="muted">Loading {id}…</p></div>;
 
-  const next = NEXT_ACTION[inc.status];
   const technique = techniqueOf(inc);
+  const responseOpen = RESPONSE_OPEN(inc.status);
+  const confirm = async () => { if (await update({ status: 'investigating' })) setTab('response'); };
 
   return (
-    <>
+    <div className={chatOpen ? 'with-drawer' : ''}>
       <section className="detail-head" aria-label="Incident summary and actions">
         <div className="detail-top">
           <Breadcrumb id={id} />
           <div style={{ display: 'flex', gap: 8 }}>
+            {inc.final_report_id
+              ? <Link className="btn btn-sm" to={`/reports/${inc.final_report_id}`}>View final report</Link>
+              : (
+                <button className="btn btn-sm" disabled={reporting} title="Save a draft report of this incident as it is now"
+                  onClick={async () => {
+                    setReporting(true);
+                    try { const r = await api.createReport({ type: 'incident', incident_ids: [id] }); navigate(`/reports/${r.report_id}`); }
+                    catch (e) { setActionError(e.message); setReporting(false); }
+                  }}>{reporting ? 'Generating report…' : 'Generate report'}</button>
+              )}
             <button className="btn btn-sm" disabled={pos <= 0} onClick={() => navigate(`/incidents/${order[pos - 1]}`)}>Previous</button>
             <button className="btn btn-sm" disabled={pos < 0 || pos >= order.length - 1} onClick={() => navigate(`/incidents/${order[pos + 1]}`)}>Next</button>
           </div>
@@ -98,65 +153,99 @@ export default function IncidentDetail() {
                 : <span className="sev sev-low">Normal</span>}
               <span className="tag">Attack probability <strong className="mono">{prob(inc.max_attack_probability)}</strong></span>
               <SeverityChip severity={inc.severity} long />
-              <span className="tag" title={`Borderline means the attack probability is within 0.10 of the model threshold`}>Model confidence <strong className={inc.low_confidence ? 'warn-text' : ''}>{inc.low_confidence ? 'borderline' : 'clear'}</strong></span>
+              <span className="tag" title="Borderline means the attack probability is within 0.10 of the model threshold">Model confidence <strong className={inc.low_confidence ? 'warn-text' : ''}>{inc.low_confidence ? 'borderline' : 'clear'}</strong></span>
             </div>
           </div>
           <div className="detail-actions">
-            <div className="status" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <label className="status" style={{ gap: 8 }}>
-                <span className="muted">Technique</span>
-                <select className="ctl" value={technique} disabled={saving}
-                  onChange={(e) => update({ technique_override: e.target.value === inc.technique_id ? null : e.target.value })}>
-                  {inc.mitre_candidates.map((c) => (
-                    <option key={c.technique_id} value={c.technique_id}>{c.technique_id} {c.technique_id === inc.technique_id ? '(model)' : `(${prob(c.confidence)})`}</option>
-                  ))}
-                  {!inc.mitre_candidates.some((c) => c.technique_id === technique) && <option value={technique}>{technique} (analyst)</option>}
-                </select>
-              </label>
-              {inc.status !== 'dismissed' && inc.status !== 'closed' && (
-                <button className="btn" disabled={saving} onClick={() => update({ status: 'dismissed' })}>Dismiss</button>
-              )}
-              {next && <button className="btn btn-primary" disabled={saving} onClick={() => update({ status: next.to })}>{next.label}</button>}
-              {REOPEN_TO[inc.status] && (
-                <button className="btn btn-primary" disabled={saving} onClick={() => update({ status: REOPEN_TO[inc.status] })}>
-                  Reopen
-                </button>
-              )}
-            </div>
-            <ol className="stepper" aria-label="Status">
-              {WORKFLOW.map((s) => {
-                const reached = WORKFLOW.indexOf(inc.status) >= WORKFLOW.indexOf(s);
-                return <li key={s} className={inc.status === s ? 'is-current' : reached ? 'is-done' : ''} aria-current={inc.status === s ? 'step' : undefined}>{STATUS_LABEL[s]}</li>;
-              })}
-              {inc.status === 'dismissed' && <li className="is-current">Dismissed</li>}
-            </ol>
             <label className="status" style={{ gap: 8 }}>
-              <span className="sr-only">Change status</span>
-              <select className="ctl ctl-quiet" value="" disabled={saving} title="Correct the status, for example after a mistaken click"
-                onChange={(e) => e.target.value && update({ status: e.target.value })}>
-                <option value="">Change status…</option>
-                {STATUSES.filter((s) => s !== inc.status).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
+              <span className="muted">Technique</span>
+              <select className="ctl" value={technique} disabled={saving}
+                onChange={(e) => update({ technique_override: e.target.value === inc.technique_id ? null : e.target.value })}>
+                {inc.mitre_candidates.map((c) => (
+                  <option key={c.technique_id} value={c.technique_id}>{c.technique_id} {c.technique_id === inc.technique_id ? '(model)' : `(${prob(c.confidence)})`}</option>
+                ))}
+                {!inc.mitre_candidates.some((c) => c.technique_id === technique) && <option value={technique}>{technique} (analyst)</option>}
               </select>
             </label>
+            <ol className="stepper stepper-ro" aria-label="Status">
+              {inc.status === 'dismissed'
+                ? <li className="is-current" aria-current="step">Dismissed</li>
+                : STAGES.map(([k, label], i) => {
+                  const at = STAGES.findIndex(([, , ss]) => ss.includes(inc.status));
+                  return (
+                    <li key={k} className={i === at ? 'is-current' : i < at ? 'is-done' : ''} aria-current={i === at ? 'step' : undefined}>
+                      {i < at && <span aria-hidden="true">✓ </span>}{label}
+                    </li>
+                  );
+                })}
+            </ol>
+            <button type="button" className="btn btn-sm btn-ghost" disabled={saving} onClick={() => setDialog('correct')}
+              title="Correct the status, for example after a mistaken click">Change status…</button>
           </div>
         </div>
+        <StageBar inc={inc} saving={saving} tab={tab}
+          onConfirm={confirm} onDismiss={() => setDialog('dismiss')} onClose={() => setDialog('close')}
+          onReopen={(to) => update({ status: to })} onGoResponse={() => setTab('response')} />
         <div role="tablist" className="tabs" style={{ borderBottom: 'none' }}>
-          {TABS.map(([k, label]) => (
-            <button key={k} role="tab" className="tab" aria-selected={tab === k} onClick={() => setTab(k)}>{label}</button>
-          ))}
+          {TABS.map(([k, label]) => {
+            const locked = k === 'response' && !responseOpen;
+            return (
+              <button key={k} role="tab" className={`tab${locked ? ' is-locked' : ''}`} aria-selected={tab === k}
+                aria-disabled={locked || undefined}
+                title={locked ? (inc.status === 'dismissed' ? 'Dismissed incidents have no response' : 'Confirm the attack to start the response') : undefined}
+                onClick={() => !locked && setTab(k)}>
+                {locked && <span aria-hidden="true">🔒︎ </span>}{label}
+              </button>
+            );
+          })}
         </div>
       </section>
 
       <div className="page">
         <ErrorNote message={actionError} />
-        {tab === 'triage' && (
-          <Triage inc={inc} model={primaryModel} saving={saving} onRegenerate={() => load({ refresh: true })}
+        {tab === 'attack' && <AttackTab inc={inc} mx={mx} onRegenerate={() => load({ refresh: true })} />}
+        {tab === 'model' && (
+          <ModelAnalysis inc={inc} mx={mx} primary={primaryModel} saving={saving}
             onUseTechnique={(t) => update({ technique_override: t === inc.technique_id ? null : t })} />
         )}
-        {tab === 'response' && <Response inc={inc} saving={saving} update={update} />}
-        {tab === 'research' && <Research inc={inc} primary={primaryModel} />}
+        {tab === 'response' && (responseOpen
+          ? <Response inc={inc} saving={saving} update={update} />
+          : (
+            <section className="panel empty" role="status">
+              {inc.status === 'dismissed' ? 'This incident was dismissed, so it has no response.' : 'Confirm the attack first: the response opens once the incident is confirmed.'}
+            </section>
+          ))}
       </div>
-    </>
+
+      {!chatOpen && (
+        <button className="chat-fab" onClick={() => setChatOpen(true)}>
+          <ChatIcon /> Ask about this incident{asked > 0 && <span className="chat-fab-n" aria-label={`${asked} asked`}>{asked}</span>}
+        </button>
+      )}
+      <aside className={`chat-drawer${chatOpen ? ' is-open' : ''}`} aria-hidden={!chatOpen} aria-label="Ask about this incident">
+        <IncidentChat incidentId={inc.incident_id} onCount={setAsked} onClose={() => setChatOpen(false)} />
+      </aside>
+
+      {dialog === 'dismiss' && (
+        <DismissDialog saving={saving} onCancel={() => setDialog(null)}
+          onDismiss={async (reason, note) => { if (await update({ status: 'dismissed', reason, ...(note ? { note } : {}) })) setDialog(null); }} />
+      )}
+      {dialog === 'correct' && (
+        <CorrectDialog inc={inc} saving={saving} onCancel={() => setDialog(null)}
+          onCorrect={async (status, reason) => { if (await update({ status, correction: true, reason })) setDialog(null); }} />
+      )}
+      {dialog === 'close' && (
+        <CloseDialog inc={inc} onCancel={() => setDialog(null)} update={update} saving={saving} error={actionError} />
+      )}
+    </div>
+  );
+}
+
+function ChatIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 5h16v11H9l-5 4z" /><path d="M8 9.5h8M8 12.5h5" />
+    </svg>
   );
 }
 
@@ -164,21 +253,247 @@ function Breadcrumb({ id }) {
   return <div className="small"><Link to="/incidents">Incidents</Link><span className="muted"> / </span><span className="mono">{id}</span></div>;
 }
 
-/* ---------------- Triage ---------------- */
+/** The one thing to do next, under the title. */
+function StageBar({ inc, saving, tab, onConfirm, onDismiss, onClose, onReopen, onGoResponse }) {
+  const s = inc.status;
+  if (s === 'new') {
+    return (
+      <div className="stage-bar">
+        <span><strong>Is this a real attack?</strong> <span className="muted">Confirm it to start the response, or dismiss it as a false positive.</span></span>
+        <span className="stage-actions">
+          <button className="btn" disabled={saving} onClick={onDismiss}>Dismiss…</button>
+          <button className="btn btn-primary" disabled={saving} onClick={onConfirm}>Confirm attack</button>
+        </span>
+      </div>
+    );
+  }
+  if (s === 'confirmed' || s === 'investigating') {
+    const n = (inc.mitigations_applied?.length || 0) + (inc.custom_mitigations?.length || 0);
+    const noted = responseNotes(inc).length > 0;
+    return (
+      <div className="stage-bar is-response">
+        <span><strong>Response open.</strong> <span className="muted">
+          {n === 0 ? 'Choose the mitigations to apply.' : !noted ? 'Describe what was done.' : 'Ready to mark contained.'}
+        </span></span>
+        <span className="stage-actions">
+          <button className="btn btn-ghost" disabled={saving} onClick={onDismiss}>Dismiss as false positive…</button>
+          {tab !== 'response' && <button className="btn btn-primary" onClick={onGoResponse}>Go to response</button>}
+        </span>
+      </div>
+    );
+  }
+  if (s === 'contained') {
+    return (
+      <div className="stage-bar is-contained">
+        <span><strong>Contained.</strong> <span className="muted">Close it with a conclusion; the final report is written then.</span></span>
+        <span className="stage-actions">
+          <button className="btn btn-ghost" disabled={saving} onClick={() => onReopen('investigating')}>Back to response</button>
+          <button className="btn btn-primary" disabled={saving} onClick={onClose}>Close incident</button>
+        </span>
+      </div>
+    );
+  }
+  if (s === 'closed') {
+    return (
+      <div className="stage-bar is-closed">
+        <span><strong>Closed.</strong> <span className="muted">{inc.conclusion}</span></span>
+        <span className="stage-actions">
+          {!inc.final_report_id && <span className="small muted"><span className="pulse" /> Writing the final report…</span>}
+          <button className="btn btn-ghost" disabled={saving} onClick={() => onReopen('investigating')}>Reopen</button>
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className="stage-bar is-dismissed">
+      <span><strong>Dismissed as a false positive.</strong> <span className="muted">{inc.dismiss_reason}</span></span>
+      <span className="stage-actions"><button className="btn" disabled={saving} onClick={() => onReopen('new')}>Reopen</button></span>
+    </div>
+  );
+}
 
-function Triage({ inc, model: primaryModel, saving, onRegenerate, onUseTechnique }) {
-  const mx = useModelExplanation(inc.incident_id, inc.edge_count);
+function DismissDialog({ saving, onCancel, onDismiss }) {
+  const [reason, setReason] = useState('');
+  const [note, setNote] = useState('');
+  const [err, setErr] = useState(null);
+  const go = () => {
+    if (!reason) return setErr('Choose a reason');
+    if (reason === 'Other' && !note.trim()) return setErr('Say why it is not an attack');
+    onDismiss(reason === 'Other' ? note.trim() : reason, reason === 'Other' ? null : note.trim() || null);
+    return null;
+  };
+  return (
+    <Modal title="Dismiss as a false positive" onClose={onCancel}
+      footer={<><button className="btn" onClick={onCancel}>Cancel</button><button className="btn btn-primary" disabled={saving} onClick={go}>Dismiss</button></>}>
+      <fieldset className="dialog-field">
+        <legend className="small muted">Why is it not an attack?</legend>
+        {DISMISS_REASONS.map((r) => (
+          <label key={r} className="check-row"><input type="radio" name="reason" checked={reason === r} onChange={() => { setReason(r); setErr(null); }} />{r}</label>
+        ))}
+      </fieldset>
+      <label className="dialog-field">
+        <span className="small muted">{reason === 'Other' ? 'Reason' : 'Details (optional)'}</span>
+        <textarea className="ctl" rows={3} value={note} onChange={(e) => { setNote(e.target.value); setErr(null); }}
+          placeholder="The IT team's weekly vulnerability scan" />
+      </label>
+      {err && <p className="small warn-text" role="alert" style={{ margin: 0 }}>{err}</p>}
+      <p className="small muted" style={{ margin: 0 }}>The reason is kept in the activity log and counted in summary reports. Reopen brings it back to triage.</p>
+    </Modal>
+  );
+}
+
+function CorrectDialog({ inc, saving, onCancel, onCorrect }) {
+  const [status, setStatus] = useState('');
+  const [reason, setReason] = useState('');
+  const [err, setErr] = useState(null);
+  const go = () => {
+    if (!status) return setErr('Choose a status');
+    if (!reason.trim()) return setErr('A correction needs a reason');
+    onCorrect(status, reason.trim());
+    return null;
+  };
+  return (
+    <Modal title="Correct the status" onClose={onCancel}
+      footer={<><button className="btn" onClick={onCancel}>Cancel</button><button className="btn btn-primary" disabled={saving} onClick={go}>Correct</button></>}>
+      <p className="small muted" style={{ margin: 0 }}>For fixing a mistake. The normal steps are the buttons under the title; a correction skips their checks and is marked in the activity log.</p>
+      <label className="dialog-field">
+        <span className="small muted">New status</span>
+        <select className="ctl" value={status} onChange={(e) => { setStatus(e.target.value); setErr(null); }}>
+          <option value="">Choose…</option>
+          {STATUSES.filter((s) => s !== inc.status).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
+        </select>
+      </label>
+      <label className="dialog-field">
+        <span className="small muted">Reason</span>
+        <input className="ctl" value={reason} onChange={(e) => { setReason(e.target.value); setErr(null); }} placeholder="Closed by mistake" />
+      </label>
+      {err && <p className="small warn-text" role="alert" style={{ margin: 0 }}>{err}</p>}
+    </Modal>
+  );
+}
+
+const WRITING_STEPS = ['Collecting the response record', 'Writing the explanation and charts', 'Laying out the report'];
+
+/** Close: conclusion -> the final report being written -> a preview with Download PDF. */
+function CloseDialog({ inc, onCancel, update, saving, error }) {
+  const [phase, setPhase] = useState(inc.status === 'closed' ? 'writing' : 'form');
+  const [conclusion, setConclusion] = useState('');
+  const [err, setErr] = useState(null);
+  const [elapsed, setElapsed] = useState(0);
+  const [report, setReport] = useState(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const doc = useRef(null);
+
+  useEffect(() => {
+    if (phase !== 'writing') return undefined;
+    let alive = true, timer;
+    const t0 = Date.now();
+    const tick = setInterval(() => setElapsed((Date.now() - t0) / 1000), 300);
+    const poll = () => api.finalReport(inc.incident_id).then(async (r) => {
+      if (!alive) return;
+      if (r.status === 'ready') {
+        const full = await api.report(r.report_id);
+        if (alive) { setReport(full); setPhase('ready'); }
+      } else if (r.status === 'error') {
+        setErr(r.message); setPhase('error');
+      } else timer = setTimeout(poll, 1000);
+    }).catch((e) => { if (alive) { setErr(e.message); setPhase('error'); } });
+    poll();
+    return () => { alive = false; clearTimeout(timer); clearInterval(tick); };
+  }, [phase, inc.incident_id]);
+
+  const submit = async () => {
+    if (!conclusion.trim()) return setErr('Write a one-line conclusion');
+    if (await update({ status: 'closed', conclusion: conclusion.trim() })) setPhase('writing');
+    return null;
+  };
+  const retry = async () => {
+    setErr(null);
+    try { await api.rewriteFinalReport(inc.incident_id); setPhase('writing'); } catch (e) { setErr(e.message); }
+  };
+  const pdf = async () => {
+    setPdfBusy(true);
+    try { await downloadPdf(doc.current, report); } catch (e) { setErr(`The PDF couldn't be made: ${e.message}`); } finally { setPdfBusy(false); }
+  };
+
+  if (phase === 'form') {
+    return (
+      <Modal title={`Close ${inc.incident_id}`} onClose={onCancel}
+        footer={<><button className="btn" onClick={onCancel}>Cancel</button><button className="btn btn-primary" disabled={saving} onClick={submit}>Close and write report</button></>}>
+        <label className="dialog-field">
+          <span className="small muted">Conclusion</span>
+          <textarea className="ctl" rows={3} value={conclusion} autoFocus onChange={(e) => { setConclusion(e.target.value); setErr(null); }}
+            placeholder="External reconnaissance; source blocked, no follow-up logins found" />
+        </label>
+        {(err || error) && <p className="small warn-text" role="alert" style={{ margin: 0 }}>{err || error}</p>}
+        <p className="small muted" style={{ margin: 0 }}>Closing writes the final report with the attack graph, the response timeline and the charts.</p>
+      </Modal>
+    );
+  }
+  if (phase === 'writing' || phase === 'error') {
+    const at = elapsed < 2 ? 0 : elapsed < 6 ? 1 : 2;
+    return (
+      <Modal title={phase === 'error' ? 'The final report failed' : 'Writing the final report'} onClose={onCancel}
+        footer={phase === 'error'
+          ? <><button className="btn" onClick={onCancel}>Close</button><button className="btn btn-primary" onClick={retry}>Try again</button></>
+          : <button className="btn" onClick={onCancel}>Hide; tell me when it's ready</button>}>
+        {phase === 'error' ? <p className="small warn-text" role="alert" style={{ margin: 0 }}>{err}</p> : (
+          <ol className="writing-steps" aria-live="polite">
+            {WRITING_STEPS.map((s, i) => (
+              <li key={s} className={i < at ? 'is-done' : i === at ? 'is-current' : ''}>
+                <span className="writing-mark" aria-hidden="true">{i < at ? '✓' : i === at ? <span className="pulse" /> : ''}</span>{s}
+              </li>
+            ))}
+          </ol>
+        )}
+        <p className="small muted" style={{ margin: 0 }}>{inc.incident_id} is closed. The report usually takes 5 to 15 seconds.</p>
+      </Modal>
+    );
+  }
+  return (
+    <Modal wide title={`Final report ${report.report_id} is ready`} onClose={onCancel}
+      footer={(
+        <>
+          {err && <span className="small warn-text" role="alert" style={{ marginRight: 'auto' }}>{err}</span>}
+          <Link className="btn" to={`/reports/${report.report_id}`}>Open in Reports</Link>
+          <button className="btn btn-primary" disabled={pdfBusy} onClick={pdf}>{pdfBusy ? 'Making the PDF…' : 'Download PDF'}</button>
+        </>
+      )}>
+      <div className="report-preview"><ReportDocument report={report} docRef={doc} /></div>
+    </Modal>
+  );
+}
+
+/* ---------------- Attack and explanation ---------------- */
+
+function AttackTab({ inc, mx, onRegenerate }) {
+  const active = new Set();
+  const evidenceNo = Object.fromEntries(inc.evidence.map((e, i) => [e.evidence_id, i + 1]));
+  return (
+    <>
+      <WindowGraph inc={inc} explained={mx?.status === 'ready' ? mx : null} />
+      <div className="row-wrap">
+        <WhyPanel inc={inc} onRegenerate={onRegenerate} />
+        <div style={{ flex: '1 1 320px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
+          <TrafficSummary edges={inc.edges} />
+        </div>
+      </div>
+      <KnowledgeGraph trace={inc.retrieval_trace} active={active} evidenceNo={evidenceNo} />
+      <EdgesTable edges={inc.edges} />
+    </>
+  );
+}
+
+/** The explanation layer: cited explanation sentences and their evidence. */
+function WhyPanel({ inc, onRegenerate }) {
   const [selected, setSelected] = useState(0);
   const ex = inc.explanation || {};
   const sentences = ex.sentences || [];
   const cited = sentences.filter((s) => s.citations?.length).length;
   const active = new Set(sentences[selected]?.citations || []);
   const evidenceNo = Object.fromEntries(inc.evidence.map((e, i) => [e.evidence_id, i + 1]));
-
   return (
-    <>
-      <div className="row-wrap">
-        <section className="panel" style={{ flex: '3 1 620px', minWidth: 0 }}>
+        <section className="panel" style={{ flex: '3 1 620px', minWidth: 0 }} aria-label="Why it was flagged">
           <div className="panel-head">
             <h2>Why it was flagged</h2>
             {ex.status === 'ready' && <span className="small muted">{cited} of {sentences.length} sentences cite evidence{ex.groundedness != null && ` · groundedness ${ex.groundedness.toFixed(2)}`}</span>}
@@ -220,10 +535,10 @@ function Triage({ inc, model: primaryModel, saving, onRegenerate, onUseTechnique
                   <article key={e.evidence_id} className={`evidence ${active.has(e.evidence_id) ? 'is-active' : ''}`}>
                     <div className="evidence-meta small">
                       <span className="mono" style={{ color: 'var(--accent)' }}>[{evidenceNo[e.evidence_id]}]</span>
-                      <span className="tag">{SOURCE_LABEL[e.source] || e.source}</span>
+                      <span className="tag">{evidenceLabel(e, SOURCE_LABEL)}</span>
                       {(() => {
                         const level = LEVEL_LABEL[e.level] || 'Technique';
-                        return level !== (SOURCE_LABEL[e.source] || e.source) && <span className={`tag ${e.level === 'tactic' ? 'warn-text' : ''}`}>{level}</span>;
+                        return level !== evidenceLabel(e, SOURCE_LABEL) && <span className={`tag ${e.level === 'tactic' ? 'warn-text' : ''}`}>{level}</span>;
                       })()}
                       {e.score != null && e.source !== 'graph' && <span className="muted" style={{ marginLeft: 'auto' }} title="Similarity between the incident and this source (1 = exact technique match)">relevance <span className="mono">{e.score.toFixed(2)}</span></span>}
                     </div>
@@ -240,19 +555,6 @@ function Triage({ inc, model: primaryModel, saving, onRegenerate, onUseTechnique
             </details>
           </div>
         </section>
-
-        <div style={{ flex: '1 1 360px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
-          <ModelExplanationPanel mx={mx} model={primaryModel} />
-          <MitrePanel inc={inc} />
-          <BehaviorPanel inc={inc} saving={saving} onUse={onUseTechnique} />
-          <TrafficSummary edges={inc.edges} />
-        </div>
-      </div>
-      <IncidentChat incidentId={inc.incident_id} />
-      <KnowledgeGraph trace={inc.retrieval_trace} active={active} evidenceNo={evidenceNo} />
-      <WindowGraph inc={inc} explained={mx?.status === 'ready' ? mx : null} />
-      <EdgesTable edges={inc.edges} />
-    </>
   );
 }
 
@@ -485,10 +787,12 @@ function EdgesTable({ edges }) {
           ))}
         </div>
       </div>
-      {shown < newest.length && (
+      {newest.length > EDGE_PAGE && (
         <div style={{ padding: 16, display: 'flex', gap: 8 }}>
-          <button className="btn" onClick={() => setShown(shown + 50)}>Show 50 more</button>
-          <span className="small muted" style={{ alignSelf: 'center' }}>Showing {num(shown)} of {num(newest.length)}</span>
+          {shown < newest.length
+            ? <button className="btn" onClick={() => setShown(newest.length)}>Show all {num(newest.length)} edges</button>
+            : <button className="btn btn-ghost" onClick={() => setShown(EDGE_PAGE)}>Show the first {EDGE_PAGE}</button>}
+          <span className="small muted" style={{ alignSelf: 'center' }}>Showing {num(Math.min(shown, newest.length))} of {num(newest.length)}</span>
         </div>
       )}
     </section>
@@ -498,34 +802,112 @@ function EdgesTable({ edges }) {
 /* ---------------- Response ---------------- */
 
 function Response({ inc, saving, update }) {
+  const editable = ['confirmed', 'investigating'].includes(inc.status);
   const [note, setNote] = useState('');
+  const [own, setOwn] = useState('');
+  const [missing, setMissing] = useState(null);
   // Show the tick at once; the server copy replaces it when the save returns.
   const [applied, setApplied] = useState(() => new Set(inc.mitigations_applied || []));
   useEffect(() => { setApplied(new Set(inc.mitigations_applied || [])); }, [inc.mitigations_applied]);
+  const custom = inc.custom_mitigations || [];
+  const chosen = applied.size + custom.length;
+  const notes = responseNotes(inc);
+  useEffect(() => { setMissing(null); }, [chosen, notes.length]);
+
   const toggle = (m) => {
     const nextSet = new Set(applied);
     nextSet.has(m) ? nextSet.delete(m) : nextSet.add(m);
     setApplied(nextSet);
     update({ mitigations_applied: [...nextSet] });
   };
+  const addOwn = (e) => {
+    e.preventDefault();
+    const v = own.trim();
+    if (!v) return;
+    update({ custom_mitigations: [...custom, v] });
+    setOwn('');
+  };
+  const removeOwn = (m) => update({ custom_mitigations: custom.filter((x) => x !== m) });
+  const saveNote = async (e) => {
+    e.preventDefault();
+    if (!note.trim()) return;
+    if (await update({ note: note.trim() })) setNote('');
+  };
+  const contain = () => {
+    if (!chosen) return setMissing('Choose or add at least one mitigation first.');
+    if (!notes.length) return setMissing('Describe what was done first (step 2).');
+    update({ status: 'contained' });
+    return null;
+  };
 
   return (
     <div className="row-wrap">
       <div style={{ flex: '3 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
-        <section className="panel">
-          <div className="panel-head"><h2>Recommended mitigations</h2><span className="small muted">From MITRE ATT&amp;CK; tick when applied</span></div>
-          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {inc.mitigations.length === 0 && <p className="muted">ATT&amp;CK lists no mitigations for this technique.</p>}
-            {inc.mitigations.map((m) => (
-              <label key={m.mitigation_id} className="check-row">
-                <input type="checkbox" checked={applied.has(m.mitigation_id)} disabled={saving} onChange={() => toggle(m.mitigation_id)} />
-                <span><span className="mono muted">{m.mitigation_id}</span> {m.name}</span>
-              </label>
-            ))}
+        <section className="panel" aria-label="Response steps">
+          <div className="panel-head">
+            <h2>Response</h2>
+            <span className="small muted">{editable ? 'Both steps are needed before the incident can be marked contained' : `${STATUS_LABEL[inc.status]}: read only`}</span>
+          </div>
+          <div className="panel-body resp-steps">
+            <div className={`resp-step${chosen ? ' is-done' : ''}`}>
+              <span className="resp-num" aria-hidden="true">{chosen ? '✓' : '1'}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <h3>Choose mitigations <span className="small muted">{chosen} chosen</span></h3>
+                <p className="small muted" style={{ margin: '0 0 8px' }}>Recommended by MITRE ATT&amp;CK for {techniqueOf(inc)}; tick the ones applied.</p>
+                {inc.mitigations.length === 0 && <p className="small muted">ATT&amp;CK lists no mitigations for this technique; add your own below.</p>}
+                {inc.mitigations.map((m) => (
+                  <label key={m.mitigation_id} className="check-row">
+                    <input type="checkbox" checked={applied.has(m.mitigation_id)} disabled={saving || !editable} onChange={() => toggle(m.mitigation_id)} />
+                    <span><span className="mono muted">{m.mitigation_id}</span> {m.name}</span>
+                  </label>
+                ))}
+                {custom.map((m) => (
+                  <div key={m} className="check-row">
+                    <input type="checkbox" checked readOnly disabled aria-label={`${m} (your own)`} />
+                    <span style={{ flex: 1 }}>{m} <span className="tag">Custom</span></span>
+                    {editable && <button className="btn btn-sm btn-ghost" disabled={saving} onClick={() => removeOwn(m)} aria-label={`Remove ${m}`}>×</button>}
+                  </div>
+                ))}
+                {editable && (
+                  <form className="status" style={{ gap: 8, marginTop: 8 }} onSubmit={addOwn}>
+                    <label htmlFor="own" className="sr-only">Add your own mitigation</label>
+                    <input id="own" className="ctl" style={{ flex: 1 }} maxLength={200} value={own} onChange={(e) => setOwn(e.target.value)}
+                      placeholder={`Block ${inc.source_ip} at the firewall`} />
+                    <button className="btn" disabled={saving || !own.trim()}>Add</button>
+                  </form>
+                )}
+              </div>
+            </div>
+            <div className={`resp-step${notes.length ? ' is-done' : ''}${!chosen ? ' is-waiting' : ''}`}>
+              <span className="resp-num" aria-hidden="true">{notes.length ? '✓' : '2'}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <h3>Describe what was done</h3>
+                {notes.length > 0 && (
+                  <ul className="resp-notes">
+                    {notes.map((n, i) => <li key={i}><span className="mono small muted">{dateTime(n.at)}</span> {n.note}</li>)}
+                  </ul>
+                )}
+                {editable && (
+                  <form onSubmit={saveNote} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <label htmlFor="note" className="sr-only">Describe what was done</label>
+                    <textarea id="note" className="ctl" rows={3} value={note} disabled={!chosen} onChange={(e) => setNote(e.target.value)}
+                      placeholder={chosen ? 'Blocked the source, checked the targeted hosts for follow-up logins' : 'Choose a mitigation first'} />
+                    <button className="btn" style={{ alignSelf: 'flex-start' }} disabled={saving || !chosen || !note.trim()}>Save note</button>
+                  </form>
+                )}
+              </div>
+            </div>
+            {editable && (
+              <div className="resp-contain">
+                <button className="btn btn-primary" disabled={saving} onClick={contain}>Mark contained</button>
+                {missing && <span className="small warn-text" role="alert">{missing}</span>}
+                {!missing && chosen > 0 && notes.length > 0 && <span className="small" style={{ color: 'var(--ok)' }}>Both steps done.</span>}
+              </div>
+            )}
           </div>
         </section>
         <section className="panel">
-          <div className="panel-head"><h2>Next steps</h2><span className="small muted">Written with the explanation</span></div>
+          <div className="panel-head"><h2>Suggested next steps</h2><span className="small muted">Written with the explanation</span></div>
           <div className="panel-body">
             {inc.explanation?.next_steps?.length
               ? <ol className="steps">{inc.explanation.next_steps.map((s, i) => <li key={i}>{s}</li>)}</ol>
@@ -541,20 +923,16 @@ function Response({ inc, saving, update }) {
             {inc.related_incident_ids.map((r) => <Link key={r} to={`/incidents/${r}`} className="tag mono">{r}</Link>)}
           </div>
         </section>
-        <section className="panel">
+        <section className="panel" aria-label="Activity">
           <div className="panel-head"><h2>Activity</h2></div>
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <form className="status" style={{ gap: 8 }} onSubmit={(e) => { e.preventDefault(); if (note.trim()) { update({ note: note.trim() }); setNote(''); } }}>
-              <label htmlFor="note" className="sr-only">Add a note</label>
-              <input id="note" className="ctl" style={{ flex: 1 }} placeholder="Add a note" value={note} onChange={(e) => setNote(e.target.value)} />
-              <button className="btn" disabled={saving || !note.trim()}>Add</button>
-            </form>
             {(inc.activity || []).length === 0 && <p className="small muted">No activity yet.</p>}
             {describeActivity(inc).reverse().map((a, i) => (
               <div key={i} className="activity">
                 <span className="mono small muted">{dateTime(a.at)}</span>
                 {a.lines.map((l, j) => <span key={j}>{l}</span>)}
                 {a.note && <span className="muted">Note: {a.note}</span>}
+                {a.report && <Link to={`/reports/${a.report}`}>Open {a.report}</Link>}
               </div>
             ))}
             {(inc.activity || []).length > 0 && <p className="small muted">Times are when the analyst acted, not traffic time.</p>}
@@ -573,19 +951,29 @@ function describeActivity(inc) {
   let status = 'new';
   let technique = null;
   let applied = [];
+  let own = [];
   return (inc.activity || []).map((a) => {
     const lines = [];
-    if (a.status && a.status !== status) lines.push(`Status changed to ${STATUS_LABEL[a.status] || a.status}`);
+    if (a.report_id) return { at: a.at, lines: [`Final report ${a.report_id} written`], report: a.report_id };
+    if (a.status && a.status !== status) {
+      const what = { confirm: 'Confirmed the attack', dismiss: 'Dismissed as a false positive', contain: 'Marked contained', close: 'Closed', reopen: 'Reopened' }[a.step];
+      lines.push(a.correction ? `Corrected the status to ${STATUS_LABEL[a.status]}` : what ?? `Status changed to ${STATUS_LABEL[a.status] || a.status}`);
+    }
+    if (a.reason) lines.push(`Reason: ${a.reason}`);
+    if (a.conclusion) lines.push(`Conclusion: ${a.conclusion}`);
     if (a.technique_override !== undefined && a.technique_override !== technique) {
       lines.push(a.technique_override ? `Technique set to ${a.technique_override}` : `Technique reset to the model's ${inc.technique_id}`);
       technique = a.technique_override;
     }
     if (Array.isArray(a.mitigations_applied)) {
-      const added = a.mitigations_applied.filter((m) => !applied.includes(m));
-      const removed = applied.filter((m) => !a.mitigations_applied.includes(m));
-      added.forEach((m) => lines.push(`Applied ${label(m)}`));
-      removed.forEach((m) => lines.push(`Unticked ${label(m)}`));
+      a.mitigations_applied.filter((m) => !applied.includes(m)).forEach((m) => lines.push(`Applied ${label(m)}`));
+      applied.filter((m) => !a.mitigations_applied.includes(m)).forEach((m) => lines.push(`Unticked ${label(m)}`));
       applied = a.mitigations_applied;
+    }
+    if (Array.isArray(a.custom_mitigations)) {
+      a.custom_mitigations.filter((m) => !own.includes(m)).forEach((m) => lines.push(`Added own action: ${m}`));
+      own.filter((m) => !a.custom_mitigations.includes(m)).forEach((m) => lines.push(`Removed own action: ${m}`));
+      own = a.custom_mitigations;
     }
     status = a.status || status;
     if (!lines.length && !a.note) lines.push('Updated');
@@ -593,76 +981,123 @@ function describeActivity(inc) {
   });
 }
 
-/* ---------------- Research ---------------- */
+/* ---------------- Model analysis ---------------- */
 
-const MODELS = [
-  { key: 'GraphSAGE', name: 'GraphSAGE', input: 'graph' },
-  { key: 'HGT', name: 'HGT', input: 'graph', full: 'Hierarchical Graph Transformer' },
-  { key: 'Mistral-7B multi-LoRA', name: 'Mistral (LoRA)', input: 'text', full: 'Mistral-7B, three LoRA adapters' },
-  { key: 'Qwen2.5-7B QLoRA', name: 'Qwen (QLoRA)', input: 'text', full: 'Qwen2.5-7B, 4-bit QLoRA' },
-  { key: 'Laya', name: 'Laya', input: 'text', full: 'Laya multi-question classifier', pending: 'Not loaded yet: per-edge predictions for Laya are pending.' },
+const OTHER_MODELS = [
+  { key: 'GraphSAGE', input: 'graph' },
+  { key: 'HGT', input: 'graph' },
+  { key: 'Mistral-7B multi-LoRA', input: 'text' },
+  { key: 'Qwen2.5-7B QLoRA', input: 'text' },
+  { key: 'Laya', input: 'text' },
+  { key: 'GraphRAG detector (Llama 3.2 3B)', input: 'cases' },
 ];
-const RAG = 'RAG';
+const ABLATION = 'GraphRAG retrieval only';
+const INPUT_LABEL = { graph: 'window graph', text: 'text summary', cases: 'similar past cases' };
 
-function Research({ inc, primary: primaryName }) {
-  const byModel = Object.fromEntries(inc.models.map((m) => [m.model, m]));
-  // the live model's row is followed by the same verdict with the RAG explanation layer on top
-  const ragDef = { key: RAG, name: `${primaryName} + RAG`, input: 'graph', full: `${primaryName} detection with the RAG explanation on the Triage tab` };
-  const rows = MODELS.flatMap((m) => (m.key === primaryName ? [m, ragDef] : [m]));
-  if (!rows.includes(ragDef)) rows.unshift({ key: primaryName, name: primaryName, input: 'graph' }, ragDef);
-  const primary = byModel[primaryName];
-  if (primary) byModel[RAG] = { ...primary, model: ragDef.name, groundedness: inc.explanation?.groundedness ?? null };
-  const present = rows.filter((m) => byModel[m.key]);
-  const attack = present.filter((m) => byModel[m.key].label === 'attack').length;
-  const techCount = {};
-  present.forEach((m) => { const t = byModel[m.key].technique_id; if (t && m.key !== RAG) techCount[t] = (techCount[t] || 0) + 1; });
-  const scored = present.filter((m) => m.key !== RAG).length;
-  const [topTech, topN] = Object.entries(techCount).sort((x, y) => y[1] - x[1])[0] || [];
-  const na = (why) => <span className="muted" title={why}>n/a</span>;
+function ModelAnalysis({ inc, mx, primary, saving, onUseTechnique }) {
   return (
-    <section className="panel">
-      <div className="panel-head"><h2>How each model judged this incident</h2></div>
-      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        {present.length > 0 && (
-          <p style={{ margin: 0 }}>
-            <strong>{attack} of {present.length}</strong> say attack
-            {topTech && <> · <strong>{topN} of {scored}</strong> say <span className="mono">{topTech}</span></>}
-            <span className="small muted"> · techniques that differ from the live model are highlighted</span>
-          </p>
+    <>
+      <h2 className="section-title" style={{ marginTop: 0 }}>Live model · {fullName(primary)}</h2>
+      {mx && mx.status !== 'unavailable' ? (
+        <div className="row-wrap">
+          <div style={{ flex: '3 1 520px', minWidth: 0 }}><ModelExplanationPanel mx={mx} model={fullName(primary)} /></div>
+          <div style={{ flex: '2 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
+            <MitrePanel inc={inc} />
+            <BehaviorPanel inc={inc} saving={saving} onUse={onUseTechnique} />
+          </div>
+        </div>
+      ) : (
+        <div className="row-wrap">
+          <div style={{ flex: '1 1 380px', minWidth: 0 }}><MitrePanel inc={inc} /></div>
+          <div style={{ flex: '1 1 380px', minWidth: 0 }}><BehaviorPanel inc={inc} saving={saving} onUse={onUseTechnique} /></div>
+        </div>
+      )}
+      <OtherModels inc={inc} primary={primary} />
+    </>
+  );
+}
+
+function OtherModels({ inc, primary }) {
+  const byModel = Object.fromEntries(inc.models.map((m) => [m.model, m]));
+  const rows = OTHER_MODELS.filter((d) => d.key !== primary);
+  const present = [primary, ...rows.map((d) => d.key)].filter((k) => byModel[k]);
+  const attack = present.filter((k) => byModel[k].label === 'attack').length;
+  const votes = {};
+  present.forEach((k) => { const t = byModel[k].technique_id; if (t) votes[t] = (votes[t] || 0) + 1; });
+  const ranked = Object.entries(votes).sort((a, b) => b[1] - a[1]);
+  const live = inc.technique_id;
+  const ablation = byModel[ABLATION];
+  const na = (why) => <span className="muted" title={why}>n/a</span>;
+  const x = (p) => `${Math.max(0, Math.min(1, (Number(p) - 0.5) / 0.5)) * 100}%`;
+  return (
+    <section className="panel" aria-label="Other models">
+      <div className="panel-head">
+        <h2>Other models</h2>
+        {present.length > 0 && <span className="small muted">{attack} of {present.length} say attack · {votes[live] ?? 0} name {live}</span>}
+      </div>
+      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {ranked.length > 0 && (
+          <div>
+            <span className="small muted">Technique votes (all models, including the live one)</span>
+            <div className="votes">
+              {ranked.map(([t, n]) => (
+                <span key={t} className={`vote${t === live ? ' is-live' : ''}`}>
+                  <span className="mono">{t}</span><span className="vote-bar" style={{ width: `${(n / present.length) * 100}%` }} /><span className="mono">×{n}</span>
+                </span>
+              ))}
+            </div>
+          </div>
         )}
+        <div className="dots" aria-label="Attack probability by model">
+          <div className="dots-axis small muted"><span>0.5</span><span>0.75</span><span>1.0</span></div>
+          {present.map((k) => (
+            <div key={k} className="dots-row">
+              <span className="dots-name">{fullName(k)}{k === primary && <span className="tag" style={{ marginLeft: 6 }}>live</span>}</span>
+              <span className="dots-track">
+                <span className={`dots-dot${byModel[k].technique_id && byModel[k].technique_id !== live ? ' is-other' : ''}`}
+                  style={{ left: x(byModel[k].attack_probability) }} title={`${prob(byModel[k].attack_probability)} · ${byModel[k].technique_id ?? 'no technique'}`} />
+              </span>
+            </div>
+          ))}
+        </div>
         <div className="table-scroll">
           <div style={{ minWidth: 760 }}>
-            <div className="model-cols thead"><span>Model</span><span>Verdict</span><span>Attack probability</span><span>Top technique</span><span>Confidence</span><span>Groundedness</span></div>
+            <div className="model-cols thead"><span>Model</span><span>Verdict</span><span>Attack probability</span><span>Top technique</span><span>Confidence</span></div>
             {rows.map((def) => {
               const m = byModel[def.key];
               if (!m) {
                 return (
                   <div key={def.key} className="model-cols trow is-missing">
-                    <span className="model-name" title={def.full}>{def.name}</span>
+                    <span className="model-name">{fullName(def.key)}</span>
                     <span className="small muted" style={{ gridColumn: '2 / -1' }}>
-                      {def.pending ?? (def.input === 'text' ? 'Not evaluated: none of these edges are in the sample this model was scored on.' : 'No outputs loaded for this model.')}
+                      {def.input === 'text' ? 'Not evaluated: none of these edges are in the sample this model was scored on.' : 'No outputs loaded for this model.'}
                     </span>
                   </div>
                 );
               }
-              const differs = m.technique_id && inc.technique_id && m.technique_id !== inc.technique_id;
+              const differs = m.technique_id && live && m.technique_id !== live;
               return (
                 <div key={def.key} className="model-cols trow">
-                  <span className="model-name" title={def.full}>{def.name}<span className="small muted model-input">{def.input === 'graph' ? 'window graph' : 'text summary'}</span></span>
+                  <span className="model-name">{fullName(def.key)}<span className="small muted model-input">{INPUT_LABEL[def.input]}</span></span>
                   <span>{m.label === 'attack' ? <span style={{ color: 'var(--sev-high)', fontWeight: 600 }}>Attack</span> : 'Normal'}</span>
                   <span className="mono">{prob(m.attack_probability)}</span>
                   <span className="mono" style={differs ? { color: 'var(--sev-medium)', fontWeight: 600 } : undefined}
-                    title={differs ? `The live model says ${inc.technique_id}` : undefined}>{m.technique_id ?? '—'}</span>
-                  <span className="mono">{m.confidence != null ? prob(m.confidence) : na(def.input === 'text' ? 'LLMs answer with labels, not per-technique scores' : 'No technique score for this edge')}</span>
-                  <span className="mono">{m.groundedness != null ? prob(m.groundedness) : na(def.key === RAG ? 'The explanation is still being written' : 'Only the live model + RAG writes a cited explanation')}</span>
+                    title={differs ? `The live model says ${live}` : undefined}>{m.technique_id ?? '—'}</span>
+                  <span className="mono">{m.confidence != null ? prob(m.confidence) : na(def.input !== 'graph' ? 'Answers with labels, not per-technique scores' : 'No technique score for this edge')}</span>
                 </div>
               );
             })}
           </div>
         </div>
+        {ablation && (
+          <details className="small muted">
+            <summary>Ablation: GraphRAG retrieval only</summary>
+            <p style={{ margin: '6px 0 0' }}>The GraphRAG detector's retrieval step without the LLM says <strong>{ablation.label}</strong> at {prob(ablation.attack_probability)}, technique <span className="mono">{ablation.technique_id ?? '—'}</span>.</p>
+          </details>
+        )}
         <details className="small muted">
           <summary>About these models</summary>
-          <p style={{ margin: '6px 0 0' }}>GraphSAGE and HGT read the 5-minute window graph; Mistral, Qwen and Laya read a text summary of each connection; Mistral and Qwen were scored on a 7,882-edge sample of the test set, so they only appear when the incident includes sampled edges. The live model + RAG row uses the live model's verdict (switch it in the sidebar); its groundedness is the share of explanation sentences that cite evidence. Full metrics: the Evaluation page.</p>
+          <p style={{ margin: '6px 0 0' }}>GraphSAGE and the Hierarchical Graph Transformer read the 5-minute window graph; Mistral, Qwen and Laya read a text summary of each connection; the GraphRAG detector retrieves similar past attack cases and lets Llama 3.2 3B decide. Mistral and Qwen were scored on a 7,882-edge sample of the test set, so they only appear when the incident includes sampled edges. Full metrics and training details are on the Models page.</p>
         </details>
       </div>
     </section>

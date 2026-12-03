@@ -263,3 +263,30 @@ def test_windows_report_high_confidence_edges(client):
     for w in body["windows"]:
         if w["window_start"] in graph_counts and not w["events"] > 400:
             assert w["high_confidence_edges"] == graph_counts[w["window_start"]]
+
+
+def test_search_falls_back_when_a_filtered_chroma_query_fails():
+    """Some chromadb builds raise 'Error finding id' on filtered queries that match few items; the search then
+    scores the filtered items itself and returns the same ranking."""
+    chromadb = pytest.importorskip("chromadb")
+    sources = {"cti": [{"id": "cti-1", "text": "The actor exploited the web server over http", "metadata": {"technique_ids": ["T1190"]}},
+                       {"id": "cti-2", "text": "They scanned ports on many hosts", "metadata": {"technique_ids": ["T1595"]}},
+                       {"id": "cti-3", "text": "Port scans of web hosts", "metadata": {"technique_ids": ["T1595"]}}]}
+    store = VectorStore.from_sources(chromadb.EphemeralClient(), fake_embed, "fake", sources)
+    where = {"technique_ids": {"$contains": "T1595"}}
+    normal = store.search("cti", "scanned ports on hosts", 5, where=where)
+
+    class Broken:
+        def __init__(self, col):
+            self.col = col
+
+        def query(self, **_):
+            raise RuntimeError("Error executing plan: Internal error: Error finding id")
+
+        def get(self, **kw):
+            return self.col.get(**kw)
+
+    store.cols["cti"] = Broken(store.cols["cti"])
+    fallback = store.search("cti", "scanned ports on hosts", 5, where=where)
+    assert [h["id"] for h in fallback] == [h["id"] for h in normal] and {h["id"] for h in fallback} == {"cti-2", "cti-3"}
+    assert [h["score"] for h in fallback] == pytest.approx([h["score"] for h in normal], abs=0.002)

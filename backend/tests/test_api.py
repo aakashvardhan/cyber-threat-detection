@@ -152,7 +152,7 @@ def test_explanation_goes_stale_and_regenerates(client):
 def test_missing_incident_is_404(client):
     response = client.get("/incidents/INC-9999")
     assert response.status_code == 404 and "INC-9999" in response.json()["detail"]
-    assert client.patch("/incidents/INC-9999", json={"status": "closed"}).status_code == 404
+    assert client.patch("/incidents/INC-9999", json={"status": "closed", "correction": True, "reason": "test"}).status_code == 404
 
 
 def test_related_incidents_share_an_ip_within_an_hour(client):
