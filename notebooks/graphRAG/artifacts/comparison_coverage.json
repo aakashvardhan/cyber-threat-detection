@@ -1,0 +1,6 @@
+{
+  "ready": true,
+  "evaluated_edges": 69161,
+  "expected_edges": 69161,
+  "reason": "All matching test edges evaluated; six metrics recomputed from scores."
+}
