@@ -4,7 +4,7 @@ import Modal from '../components/Modal.jsx';
 import { ReplayStrip } from '../components/ReplayBar.jsx';
 import { MODELS, ModelLogo, ORDER, modelInfo } from '../models/catalog.jsx';
 import { useReplay } from '../state/ReplayContext.jsx';
-import { dateTime } from '../utils/format.js';
+
 
 // Models page: the six detection models as cards (the live one glows in the middle), the chosen model's details,
 // the comparison on the full test split (metrics.json "full_split") and the alert level (GET/PUT /settings).
@@ -51,9 +51,7 @@ function CardFan({ ids, models, center, onCenter }) {
                 pointerEvents: hidden ? 'none' : 'auto',
               }}
               tabIndex={-1} onClick={() => onCenter(k)}>
-              <span className={`fan-badge${m?.active ? ' is-live' : m?.live ? ' is-ready' : ''}`}>
-                {m?.active ? 'In use' : m?.live ? (m.available ? 'Live' : 'Not installed') : 'Offline'}
-              </span>
+              {m?.active && <span className="fan-badge is-live">In use</span>}
               <span className="fan-logo"><ModelLogo icon={info.icon} size={30} /></span>
               {info.no && <span className="fan-no">MODEL {info.no}</span>}
               <span className="fan-name">{info.name}</span>
@@ -84,12 +82,12 @@ function Details({ id, model, scores, onUse, busy }) {
           <h2 style={{ margin: 0 }}>{info.no ? `Model ${info.no} · ` : ''}{info.name}</h2>
           <span className="small muted">{info.kind} · {info.short}</span>
         </div>
-        {model?.active ? <span className="tag tag-live">Live model</span>
+        {model?.active ? <button className="btn" disabled aria-pressed="true">In use</button>
           : model?.live ? (
             <button className="btn btn-primary" onClick={onUse} disabled={!model.available || busy}>
-              {model.available ? 'Use as live model' : 'Not installed'}
+              {model.available ? 'Use this model' : 'Not installed'}
             </button>
-          ) : <span className="tag">Offline only</span>}
+          ) : null}
       </div>
       {scores && (
         <div className="model-tiles">
@@ -101,7 +99,7 @@ function Details({ id, model, scores, onUse, busy }) {
         {info.input && <><dt>Input</dt><dd>{info.input}</dd></>}
         {info.trainedOn && <><dt>Trained on</dt><dd>{info.trainedOn}</dd></>}
         {info.params.map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v}</dd></Fragment>)}
-        <dt>Runs</dt><dd>{model?.live ? 'Live in the console, on CPU, every window' : 'Offline; its predictions are on each incident\'s Research tab'}</dd>
+        <dt>Runs</dt><dd>{model?.live ? 'In the console, on CPU, on every batch of traffic' : 'Scored offline on the test split (compared below)'}</dd>
       </dl>
       {info.pending && <p className="small muted" style={{ margin: 0 }}>{info.pending}.</p>}
     </section>
@@ -148,65 +146,10 @@ function Comparison({ metrics, chosen }) {
 }
 
 // ---- alert level (the high-confidence level; was the Settings page) ----
-function AlertLevel() {
-  const { data, refresh } = useReplay();
-  const [saved, setSaved] = useState(null);
-  const [value, setValue] = useState(null);
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState(null);
-  const [error, setError] = useState(null);
-  useEffect(() => { api.settings().then((s) => { setSaved(s); setValue(s.high_confidence); }).catch((e) => setError(e.message)); }, []);
-  const save = async (next) => {
-    setSaving(true); setMessage(null);
-    try {
-      const s = await api.saveSettings({ high_confidence: next });
-      setSaved(s); setValue(s.high_confidence);
-      await refresh();
-      setMessage(`Saved: high-confidence at ${s.high_confidence.toFixed(2)}.`);
-      setError(null);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-  if (error && !saved) return <section className="panel empty" role="alert">{error}</section>;
-  if (!saved) return null;
-  const [lo, hi] = saved.high_confidence_range ?? [0.5, 0.98];
-  const open = (data?.incidents ?? []).filter((i) => !['contained', 'closed', 'dismissed'].includes(i.status));
-  const would = open.filter((i) => (i.severity ? i.severity === 'high' : i.max_attack_probability >= value)).length;
-  return (
-    <section className="panel settings-panel" aria-label="Alert level">
-      <div className="panel-head">
-        <h2>Alert level</h2>
-        <span className="small muted">Unresolved incidents at or above it count as high-confidence. Detection does not change.</span>
-      </div>
-      <div className="panel-body settings-body">
-        <label className="settings-slider">
-          <span className="small muted">High-confidence at</span>
-          <input type="range" min={lo} max={hi} step={0.01} value={value} disabled={saving}
-            onChange={(e) => setValue(Number(e.target.value))} aria-label="High-confidence level" />
-          <input type="number" className="ctl" min={lo} max={hi} step={0.01} value={value} disabled={saving}
-            onChange={(e) => setValue(Math.min(hi, Math.max(lo, Number(e.target.value) || lo)))} aria-label="High-confidence level value" />
-        </label>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="btn btn-primary" disabled={value === saved.high_confidence || saving} onClick={() => save(value)}>Save</button>
-          <button className="btn" disabled={saving || saved.high_confidence === saved.default_high_confidence}
-            onClick={() => save(saved.default_high_confidence)}>Reset to {saved.default_high_confidence.toFixed(2)}</button>
-          <span className="small muted">{would} of {open.length} unresolved incidents at {value.toFixed(2)}.</span>
-          {message && <span className="small" role="status">{message}</span>}
-          {error && <span className="small warn-text" role="alert">{error}</span>}
-        </div>
-        {saved.updated_at && <p className="small muted" style={{ margin: 0 }}>Last changed {dateTime(saved.updated_at)}{saved.updated_by ? ` by ${saved.updated_by}` : ''}.</p>}
-      </div>
-    </section>
-  );
-}
-
 function sourceText(r) {
   if (!r?.window_count) return null;
   const my = (iso) => new Date(iso).toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
-  return `Traffic: ${r.window_count.toLocaleString('en-US')} held-out test windows from the UWF-ZeekData24 captures`
+  return `Live feed: simulated from ${r.window_count.toLocaleString('en-US')} held-out test windows of the UWF-ZeekData24 captures`
     + `${r.first_window_start ? ` (${my(r.first_window_start)} to ${my(r.last_window_start)})` : ''}, never seen in training.`;
 }
 
@@ -243,7 +186,7 @@ export default function Models() {
       await switchModel(confirm);
       await load();
       setConfirm(null);
-      notify(`Live model changed to ${name}`);
+      notify(`Detection model changed to ${name}`);
     } catch (e) {
       setError(e.message);
       setConfirm(null);
@@ -259,7 +202,7 @@ export default function Models() {
         <header className="page-head">
           <div>
             <h1>Models</h1>
-            <p>Choose the live detection model and compare all six on the full test split.</p>
+            <p>Choose the detection model and compare all six on the full test split.</p>
           </div>
         </header>
         {error && <section className="panel empty" role="alert">{error}</section>}
@@ -270,11 +213,10 @@ export default function Models() {
           </>
         )}
         <Comparison metrics={metrics} chosen={chosen} />
-        <AlertLevel />
         {sourceText(data?.replay) && <p className="small muted" style={{ margin: '4px 0 0' }}>{sourceText(data.replay)}</p>}
       </div>
       {confirm && (
-        <Modal title="Change the live model?" onClose={() => !busy && setConfirm(null)}
+        <Modal title="Change the detection model?" onClose={() => !busy && setConfirm(null)}
           footer={(
             <>
               <button className="btn" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
@@ -282,8 +224,8 @@ export default function Models() {
             </>
           )}>
           <p style={{ margin: 0 }}>
-            Switch the live model to <strong>{modelInfo(confirm).name}</strong>? Detection resets: the current incidents are cleared
-            and the feed starts again from the first window.
+            Switch the detection model to <strong>{modelInfo(confirm).name}</strong>? Detection resets: the current incidents are cleared
+            and the feed starts again from the first batch.
           </p>
         </Modal>
       )}

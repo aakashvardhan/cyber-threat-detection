@@ -206,8 +206,9 @@ class ModelExplainer:
 
     @staticmethod
     def _edge(edge) -> dict:
-        return {"event_id": edge.event_id, "window_start": iso(edge.window_start), "source_ip": edge.source_ip,
-                "destination_ip": edge.destination_ip, "attack_probability": round(edge.attack_probability, 4)}
+        return {"event_id": edge.event_id, "window_start": iso(edge.window_start), "seen_at": getattr(edge, "seen_at", None),
+                "source_ip": edge.source_ip, "destination_ip": edge.destination_ip,
+                "attack_probability": round(edge.attack_probability, 4)}
 
     def _run(self, incident_id: str, edge, key: str) -> None:
         started = time.perf_counter()

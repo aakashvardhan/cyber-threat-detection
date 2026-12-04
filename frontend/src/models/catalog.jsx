@@ -84,7 +84,7 @@ export const ORDER = ['graphsage', 'mistral', 'qwen', 'hgt', 'laya', 'graphrag']
 
 /** The catalog entry for an ID from GET /models, or a plain one for models the catalog does not know. */
 export function modelInfo(id, name) {
-  return MODELS[id] ?? { no: null, name: name ?? id, icon: 'graphsage', metrics: name, kind: 'Live model', base: '—', short: '', params: [] };
+  return MODELS[id] ?? { no: null, name: name ?? id, icon: 'graphsage', metrics: name, kind: 'Detection model', base: '—', short: '', params: [] };
 }
 
 // Simple line logos, one per model (stroke only, currentColor)

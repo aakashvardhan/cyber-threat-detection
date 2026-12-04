@@ -49,7 +49,7 @@ def test_admin_adds_resets_and_disables_accounts(make_settings):
         r = sai.post("/auth/password", json={"current_password": temp, "new_password": "blue-river-77"})
         assert r.status_code == 200 and r.json()["must_change_password"] is False
         assert sai.get("/incidents").status_code == 200
-        # analysts can switch models and work, but not manage accounts
+        # analysts work on incidents, but cannot manage accounts
         assert sai.get("/users").status_code == 403
         assert sai.post("/users", json={"name": "x1"}).status_code == 403
 

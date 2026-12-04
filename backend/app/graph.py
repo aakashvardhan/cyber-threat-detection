@@ -88,6 +88,9 @@ def window_graph(state: ReplayState, incident: Incident, window: pd.Timestamp, t
         "incident_id": incident.incident_id,
         "window_start": iso(window),
         "windows": [iso(w) for w in sorted({e.window_start for e in incident.edges})],
+        # when each of those windows arrived on the live feed (wall clock), for display
+        "seen_at": {iso(w): seen for w, seen in sorted({e.window_start: e.seen_at for e in incident.edges
+                                                       if e.seen_at}.items())},
         "threshold": threshold,
         "source_ip": source,
         "window_edge_count": len(rows),

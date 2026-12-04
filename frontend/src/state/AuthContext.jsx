@@ -1,4 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { homeOf } from '../utils/roles.js';
 import { api } from '../api/client.js';
 import { Logo } from '../components/icons.jsx';
 import PasswordForm from '../components/PasswordForm.jsx';
@@ -13,6 +15,12 @@ const AuthContext = createContext({ user: null, role: null, loginRequired: false
 export function AuthGate({ children }) {
   const [status, setStatus] = useState(null);      // GET /auth/me
   const [error, setError] = useState(null);
+  const navigate = useNavigate();
+  // after signing in, everyone starts on their home page: analysts on the Overview, admins on System status
+  const signedIn = useCallback((s) => {
+    setStatus(s);
+    if (s?.user && !s.must_change_password) navigate(homeOf(s.role), { replace: true });
+  }, [navigate]);
 
   const check = useCallback(() => api.me().then((s) => { setStatus(s); setError(null); }).catch((e) => setError(e.message)), []);
   useEffect(() => { check(); }, [check]);
@@ -33,7 +41,7 @@ export function AuthGate({ children }) {
   }
   if (!status) return null;
   if (status.login_required && !status.user) {
-    return <Login onSignedIn={setStatus} />;
+    return <Login onSignedIn={signedIn} />;
   }
   if (status.must_change_password) {
     return (
@@ -42,7 +50,7 @@ export function AuthGate({ children }) {
           <div className="brand"><Logo />Threat Console</div>
           <h1 id="choose-title">Choose your password</h1>
           <p className="small muted" style={{ margin: 0 }}>Signed in as <strong className="mono">{status.user}</strong> with a temporary password. Choose your own to continue.</p>
-          <PasswordForm user={status.user} first onDone={setStatus} />
+          <PasswordForm user={status.user} first onDone={signedIn} />
           <button type="button" className="btn btn-ghost btn-sm" onClick={logout}>Sign out</button>
         </div>
       </div>

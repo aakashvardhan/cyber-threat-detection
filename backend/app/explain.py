@@ -18,39 +18,32 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from app import citations
 from app.behavior import BehaviorSearch, event_fields, incident_features
 from app.store import explanation_state, fingerprint
 from app.config import Settings
 from app.incidents import Incident
 from app.knowledge import KnowledgeBase
-from app.timeutil import iso, now_iso
+from app.timeutil import now_iso
 
 log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "You are a SOC analyst writing for another analyst. Use ONLY the incident record and the numbered evidence. "
-    "Return JSON with keys 'sentences' (list of {'text', 'citations'}) and 'next_steps' (2 to 4 short imperative "
-    "actions). Write 3 to 5 sentences in this order: (1) what the source host did, from the incident record "
-    "(target_count hosts, ports, time span); citations []; (2) why this matches the technique, citing the MITRE "
-    "evidence; (3) one or two sentences on similar documented activity (procedure, CTI or CVE evidence), citing "
-    "those evidence IDs. Citations are evidence IDs such as \"E2\"; cite an ID only when its text supports the "
-    "sentence, and never write evidence IDs in the text itself. Report the number of target hosts, not IP ranges "
-    "or address lists. detector_attack_probability is the detector's confidence that the traffic is an attack. "
-    "Do not invent actors, CVEs or facts that are not in the input. If the input has 'behavior_check', the traffic "
-    "pattern matches a different technique better than the detector's: add one sentence naming that alternative "
-    "technique and asking the analyst to verify which one fits (citations [])."
+    "You are a SOC analyst writing for another analyst. Use ONLY the incident record and the numbered evidence "
+    "(the top retrieved sources). Return JSON with keys 'summary', 'sentences' and 'next_steps'. "
+    "'summary': ONE sentence of at most 35 words saying what the source host did and why it is treated as an attack "
+    "(the technique), for a list of incidents; no evidence IDs in it. "
+    "'sentences': the longer version of the summary, one paragraph of 3 or 4 sentences as a list of "
+    "{'text', 'citations'}: what the source host did (target_count hosts, ports, time span), why this matches the "
+    "technique, and what similar documented activity shows. Every sentence that uses the evidence cites the IDs "
+    "that support it, e.g. [\"E1\"]; cite an ID only when its text supports the sentence, and never write evidence "
+    "IDs in the text itself. 'next_steps': 2 to 4 short imperative actions. "
+    "Report the number of target hosts, not IP ranges or address lists. detector_attack_probability is the "
+    "detector's confidence that the traffic is an attack. Do not invent actors, CVEs or facts that are not in the input."
 )
 
-# GraphRAG: the evidence also holds facts retrieved from the ATT&CK knowledge graph (source "graph")
-GRAPH_PROMPT = SYSTEM_PROMPT + (
-    " Some evidence comes from the ATT&CK knowledge graph (source 'graph'): who uses the technique, what those "
-    "actors also do, how it is mitigated and detected, its technique community, and earlier activity from the same "
-    "source. Write 4 to 6 sentences: after the technique sentence, add one sentence on documented users of the "
-    "technique, citing that graph evidence and saying they are documented users, never that they did this incident; "
-    "and one sentence on what to watch for next, naming one or two techniques from the graph evidence with the share "
-    "of actors that use them. If there is 'Earlier activity from this source' evidence, say whether the sequence "
-    "matches documented tradecraft, citing it. In next_steps, include watching for those next techniques."
-)
+# kept for scripts that compare against the earlier prompt (scripts/eval_*.py)
+GRAPH_PROMPT = SYSTEM_PROMPT
 
 
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)")
@@ -114,9 +107,19 @@ def incident_brief(incident: Incident, kb: KnowledgeBase) -> dict:
         "services": services,
         "ports": ports[:20],
         "detector_attack_probability": round(max(e.attack_probability for e in incident.edges), 3),
-        "first_seen": iso(incident.first_window),
-        "last_seen": iso(incident.last_window),
+        "first_seen": _seconds(incident.first_seen),
+        "last_seen": _seconds(incident.last_seen),
     }
+
+
+def _seconds(stamp: str | None) -> str | None:
+    """2026-12-03T22:05:13.250Z -> 2026-12-03T22:05:13Z (the LLM and the analyst need no milliseconds)."""
+    return re.sub(r"\.\d+Z$", "Z", stamp) if stamp else stamp
+
+
+def time_span(brief: dict) -> str:
+    first, last = brief.get("first_seen"), brief.get("last_seen")
+    return f"at {first}" if first == last else f"between {first} and {last}"
 
 
 def retrieval_query(brief: dict) -> str:
@@ -126,32 +129,36 @@ def retrieval_query(brief: dict) -> str:
 
 
 def fallback_explanation(brief: dict, evidence: list[dict], mitigations: list[dict]) -> dict:
-    sentences = [{
-        "text": (f"{brief['source_ip']} contacted {brief['target_count']} host(s) over {brief['edge_count']} "
-                 f"connection record(s) between {brief['first_seen']} and {brief['last_seen']}; the detector "
-                 f"rates it up to {brief['detector_attack_probability']:.0%} likely to be an attack."),
-        "citations": [],
-    }]
-    mitre = next((e for e in evidence if e["source"] == "mitre"), None)
+    """Evidence-only explanation (no LLM): a one-sentence summary and a short paragraph built from the top-k chunks."""
+    technique = f"{brief['technique_id']} {brief['technique_name']}"
+    summary = (f"{brief['source_ip']} contacted {brief['target_count']} host(s) in {brief['edge_count']} connection(s), "
+               f"a pattern that matches {technique} ({brief['tactic']}); attack probability "
+               f"{min(0.99, brief['detector_attack_probability']):.2f}.")
+    sentences = [{"text": (f"{brief['source_ip']} contacted {brief['target_count']} host(s) over {brief['edge_count']} "
+                           f"connection record(s) {time_span(brief)}, and the detector rates it up to "
+                           f"{brief['detector_attack_probability']:.0%} likely to be an attack."), "citations": []}]
+    chunks = [e for e in evidence if e.get("cited", e.get("source") != "graph")]
+    mitre = next((e for e in chunks if e["source"] == "mitre"), None)
     if mitre:
-        sentences.append({"text": (f"The behaviour matches MITRE ATT&CK {mitre['ref']} ({mitre['title']}) in the "
-                                   f"{brief['tactic']} tactic: {mitre['text']}"), "citations": [mitre["evidence_id"]]})
-    for item in [e for e in evidence if e["source"] == "graph" and e["level"] in ("path", "history")][:2]:
-        sentences.append({"text": f"{item['title']}: {item['text']}", "citations": [item["evidence_id"]]})
-    for item in [e for e in evidence if e["source"] not in ("mitre", "graph")][:2]:
-        prefix = "Related tradecraft" if item["level"] == "tactic" else "Documented use"
-        sentences.append({"text": f"{prefix}: {item['title']} - {item['text']}", "citations": [item["evidence_id"]]})
-    check = brief.get("behavior_check")
-    if check and check.get("agrees_with_detector") is False and check.get("candidates"):
-        alt = check["candidates"][0]
-        sentences.append({"text": (f"The traffic pattern ({check['reading'][0]}) matches {alt['technique_id']} "
-                                   f"({alt['name']}) more closely than the detector's technique; verify which one fits "
-                                   "before acting."), "citations": []})
+        sentences.append({"text": f"This matches MITRE ATT&CK {mitre['ref']} ({mitre['title']}) in the {brief['tactic']} "
+                                  f"tactic: {_first_sentence(mitre['text'])}", "citations": [mitre["evidence_id"]]})
+    others = [e for e in chunks if e["source"] != "mitre"]
+    if others:
+        sentences.append({"text": "Similar documented activity: " + "; ".join(
+            f"{e['title']} - {_first_sentence(e['text'])}" for e in others[:2]),
+            "citations": [e["evidence_id"] for e in others[:2]]})
     steps = [f"Confirm whether {brief['source_ip']} is an authorised scanner or admin host; if not, isolate or rate-limit it.",
-             f"Review logs for {brief['source_ip']} around {brief['first_seen']}-{brief['last_seen']}"
+             f"Review logs for {brief['source_ip']} {time_span(brief)}"
              + (f", focusing on {', '.join(brief['services'])}" if brief["services"] else "") + "."]
     steps += [f"Apply mitigation {m['mitigation_id']} ({m['name']})." for m in mitigations[:3]]
-    return {"sentences": sentences, "next_steps": steps}
+    return {"summary": summary, "sentences": sentences, "next_steps": steps}
+
+
+def _first_sentence(text: str, limit: int = 220) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    match = re.search(r"(.+?[.!?])(\s|$)", text)
+    first = match.group(1) if match else text
+    return first if len(first) <= limit else first[:limit].rsplit(" ", 1)[0] + "..."
 
 
 def _first_json_object(text: str) -> dict:
@@ -179,7 +186,9 @@ def parse_llm_json(text: str, valid_ids: set[str]) -> dict:
                               "citations": [c for c in item.get("citations", []) if c in valid_ids]})
     if not sentences:
         raise ValueError("LLM reply had no sentences")
-    return {"sentences": sentences, "next_steps": [str(s) for s in payload.get("next_steps", []) if str(s).strip()]}
+    summary = re.sub(r"\s*\[?\bE\d+\b\]?", "", str(payload.get("summary") or "")).strip() or sentences[0]["text"]
+    return {"summary": summary, "sentences": sentences,
+            "next_steps": [str(s) for s in payload.get("next_steps", []) if str(s).strip()]}
 
 
 class LLMClient:
@@ -229,6 +238,7 @@ class ExplanationManager:
         self.waiting: dict[tuple, list] = {}      # incidents re-created (Reset) while their job was running
         self.store = None            # incident store: ready explanations are saved there
         self.model_name = lambda: None
+        self.limited_until = 0.0     # the LLM provider said 429 (rate limit): background summaries wait until then
 
     def _key(self, incident: Incident, model: str | None = None) -> tuple:
         return (model if model is not None else self.model_name(), incident.incident_id, fingerprint(incident))
@@ -270,10 +280,14 @@ class ExplanationManager:
             retrieval = self.kb.retrieve(brief["technique_id"], brief["tactic"], retrieval_query(brief),
                                          self.settings.retrieval_top_k, self.settings.retrieval_min_score, event=event)
             retrieval.trace.setdefault("retriever", "vector" if self.kb.vector is not None else "token")
-        trace = dict(retrieval.trace)
+        k = self.settings.retrieval_top_k
+        cited, facts, renamed = citations.select(retrieval.evidence, k, retrieval_query(brief), self._embed())
+        trace = citations.remap_trace(dict(retrieval.trace), renamed)
+        trace["top_k"] = k
+        trace["cited"] = len(cited)
         if check:
             trace["behavior_check"] = check
-        incident.evidence = retrieval.evidence
+        incident.evidence = [*cited, *facts]
         incident.retrieval_trace = trace
         incident.cve_status = retrieval.cve_status
         incident.explanation = {"status": "generating", "started_at": now_iso(),
@@ -281,7 +295,11 @@ class ExplanationManager:
                                 "sentences": [], "next_steps": []}
         key = self._key(incident)            # the model is captured now: a model switch must not relabel the result
         self.running.add(key)
-        self.pool.submit(self._run, incident, brief, list(retrieval.evidence), key)
+        self.pool.submit(self._run, incident, brief, list(cited), key)
+
+    def _embed(self):
+        vector = getattr(self.kb, "vector", None)
+        return getattr(vector, "embed", None) if vector is not None else None
 
     def _history(self, incident: Incident) -> list[dict]:
         """Earlier incidents from the same source (only ones that ended before this one started)."""
@@ -289,7 +307,7 @@ class ExplanationManager:
             return []
         try:
             return [{"incident_id": i.incident_id, "technique_id": i.effective_technique,
-                     "name": self.kb.technique_name(i.effective_technique), "first_seen": iso(i.first_window),
+                     "name": self.kb.technique_name(i.effective_technique), "first_seen": _seconds(i.first_seen),
                      "target_count": len({e.destination_ip for e in i.edges})} for i in self.history(incident)]
         except Exception:  # noqa: BLE001 - the history is optional context
             log.exception("Could not collect the history of %s", incident.incident_id)
@@ -316,15 +334,25 @@ class ExplanationManager:
                     "incident": brief,
                     "evidence": [{k: e[k] for k in ("evidence_id", "source", "level", "ref", "title", "text")} for e in evidence],
                     "mitigations": mitigations[:5]}, ensure_ascii=False))
-                system = GRAPH_PROMPT if any(e["source"] == "graph" for e in evidence) else SYSTEM_PROMPT
                 try:
-                    parsed = parse_llm_json(self.client.chat(prompt, system), {e["evidence_id"] for e in evidence})
-                    result = {"sentences": [{"text": redactor.reveal(s["text"]), "citations": s["citations"]}
+                    parsed = parse_llm_json(self.client.chat(prompt, SYSTEM_PROMPT), {e["evidence_id"] for e in evidence})
+                    result = {"summary": redactor.reveal(parsed["summary"]),
+                              "sentences": [{"text": redactor.reveal(s["text"]), "citations": s["citations"]}
                                             for s in parsed["sentences"]],
                               "next_steps": [redactor.reveal(s) for s in parsed["next_steps"]]}
                     mode, model = "llm", self.settings.llm_model
                 except Exception as exc:  # noqa: BLE001 - keep the demo usable without the LLM
-                    log.warning("LLM explanation failed for %s: %s: %s", incident.incident_id, type(exc).__name__, exc)
+                    response = getattr(exc, "response", None)
+                    if response is not None and response.status_code == 429:
+                        try:
+                            wait = float(response.headers.get("retry-after", 60))
+                        except ValueError:
+                            wait = 60.0
+                        if time.time() >= self.limited_until:
+                            log.warning("LLM rate limit (429): background summaries wait %.0f s", wait)
+                        self.limited_until = max(self.limited_until, time.time() + max(wait, 10.0))
+                    else:
+                        log.warning("LLM explanation failed for %s: %s: %s", incident.incident_id, type(exc).__name__, exc)
                     message = f"LLM unavailable, used evidence-only fallback ({type(exc).__name__})"
             if result is None:
                 result = fallback_explanation(brief, evidence, mitigations)
@@ -352,6 +380,10 @@ class ExplanationManager:
         model = key[0]
         if ready and self.store is not None and model:
             self.store.save(model, incident.incident_id, snapshot)
+
+    def rate_limit_wait(self) -> float:
+        """Seconds to wait before the next background LLM call (0 = go)."""
+        return max(0.0, self.limited_until - time.time())
 
     def wait_idle(self, timeout: float = 10.0) -> None:
         """Test helper: block until no explanation job is running."""

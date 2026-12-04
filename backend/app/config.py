@@ -119,8 +119,12 @@ class Settings:
     console_users: dict = field(default_factory=dict)
     session_secret: str | None = None       # signs the session cookie; defaults to one derived from API_KEY
     session_hours: float = 12.0
-    live_speed: int = 300                  # live feed speed, a multiple of real time (1, 60, 300 or 1200)
-    live_autostart: bool = False           # start the live feed when the backend starts
+    live_speed: int = 4                    # live feed speed in batches per second (1, 2, 4 or 8)
+    live_autostart: bool = False           # start the live feed when the backend starts (normally off: it starts
+                                           # when an analyst signs in)
+    live_loop: bool = True                 # start over from the first batch when the test data runs out
+    summary_per_minute: int = 6            # background incident summaries (LLM calls) per minute at most
+    live_idle_pause_s: float = 0.0         # pause the feed when no analyst console has looked for this long (0 = never)
     kb_sync_feeds: list = field(default_factory=list)   # RSS feeds of threat advisories for the knowledge base
     kb_sync_hours: float = 0.0             # how often to read them; 0 = only with "Sync now"
     retrieval_top_k: int = 5
@@ -204,8 +208,11 @@ class Settings:
             console_users=parse_users(_env("CONSOLE_USERS", "")),
             session_secret=_env("SESSION_SECRET", "") or None,
             session_hours=float(_env("SESSION_HOURS", "12")),
-            live_speed=int(_env("LIVE_SPEED", "300")),
+            live_speed=_live_speed(_env("LIVE_SPEED", "4")),
             live_autostart=_env("LIVE_AUTOSTART", "false").strip().lower() in ("1", "true", "yes", "on"),
+            live_loop=_env("LIVE_LOOP", "true").strip().lower() in ("1", "true", "yes", "on"),
+            summary_per_minute=int(_env("SUMMARY_PER_MINUTE", "6")),
+            live_idle_pause_s=float(_env("LIVE_IDLE_PAUSE_S", "90")),
             kb_sync_feeds=[f.strip() for f in _env("KB_SYNC_FEEDS", CISA_FEED).split(",") if f.strip()],
             kb_sync_hours=float(_env("KB_SYNC_HOURS", "6")),
         )
@@ -219,6 +226,16 @@ class Settings:
             raise ValueError("The login page is on: set CONSOLE_USERS=name:password,name2:password2 "
                              "(passwords of 8+ characters) in backend/.env or the compose .env, or LOGIN=off to run without it.")
         return settings
+
+
+def _live_speed(text: str) -> int:
+    """Batches per second (1, 2, 4, 8). Older .env files hold a multiple of real time (60, 300, 1200): those, and
+    anything else unknown, mean the default x4."""
+    try:
+        value = int(float(text))
+    except ValueError:
+        return 4
+    return value if value in (1, 2, 4, 8) else 4
 
 
 def parse_users(text: str) -> dict[str, str]:

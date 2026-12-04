@@ -130,10 +130,10 @@ export default function WindowGraph({ inc, explained = null }) {
           </div>
           {g.windows.length > 1 && (
             <select className="ctl" value={g.window_start} onChange={(e) => setWindowStart(e.target.value)} aria-label="Window">
-              {g.windows.map((w, i) => <option key={w} value={w}>{dateTime(w)} ({i + 1} of {g.windows.length})</option>)}
+              {g.windows.map((w, i) => <option key={w} value={w}>{dateTime(g.seen_at?.[w] || w)} ({i + 1} of {g.windows.length})</option>)}
             </select>
           )}
-          {g.windows.length === 1 && <span className="small muted">{dateTime(g.window_start)}</span>}
+          {g.windows.length === 1 && <span className="small muted">{dateTime(g.seen_at?.[g.window_start] || g.window_start)}</span>}
         </div>
       </div>
       <div className="graph-stats">

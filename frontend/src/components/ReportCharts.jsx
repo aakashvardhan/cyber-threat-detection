@@ -79,18 +79,18 @@ export function WindowBars({ rows }) {
   if (!rows?.length) return null;
   const n = rows.length, w = Math.min(28, 480 / n), max = Math.max(...rows.map((r) => r.edges), 1);
   const peak = rows.reduce((a, b) => (b.edges > a.edges ? b : a));
-  const hm = (iso) => iso.slice(11, 16);
+  const hm = (r) => (r.seen_at || r.window_start).slice(11, 19);   // arrival time on the live feed
   return (
-    <svg viewBox="0 0 520 130" width="100%" role="img" aria-label={`Flagged edges per window, peak ${peak.edges} at ${hm(peak.window_start)}`}>
+    <svg viewBox="0 0 520 130" width="100%" role="img" aria-label={`Flagged edges per batch, peak ${peak.edges} at ${hm(peak)}`}>
       <line x1="20" y1="104" x2="510" y2="104" stroke={PAPER.line} />
       {rows.map((r, i) => {
         const bh = Math.max(2, (r.edges / max) * 90);
-        return <rect key={r.window_start} x={20 + i * w} y={104 - bh} width={Math.max(1, w - 2)} height={bh} rx="1.5"
+        return <rect key={`${r.window_start}-${i}`} x={20 + i * w} y={104 - bh} width={Math.max(1, w - 2)} height={bh} rx="1.5"
           fill={r.max_probability >= 0.8 ? PAPER.red : PAPER.amber} />;
       })}
-      <text x="20" y="120" fontSize="10.5" fill={PAPER.muted}>{hm(rows[0].window_start)}</text>
-      {n > 1 && <text x={20 + (n - 1) * w + w} y="120" fontSize="10.5" textAnchor="end" fill={PAPER.muted}>{hm(rows[n - 1].window_start)}</text>}
-      <text x="510" y="12" fontSize="10.5" textAnchor="end" fill={PAPER.muted}>peak {peak.edges} at {hm(peak.window_start)}</text>
+      <text x="20" y="120" fontSize="10.5" fill={PAPER.muted}>{hm(rows[0])}</text>
+      {n > 1 && <text x={20 + (n - 1) * w + w} y="120" fontSize="10.5" textAnchor="end" fill={PAPER.muted}>{hm(rows[n - 1])}</text>}
+      <text x="510" y="12" fontSize="10.5" textAnchor="end" fill={PAPER.muted}>peak {peak.edges} at {hm(peak)}</text>
     </svg>
   );
 }

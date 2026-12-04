@@ -7,7 +7,8 @@
 #   API              http://localhost:8000/docs   (this machine only)
 #   Neo4j Browser    http://localhost:7474        (this machine only; user neo4j, password NEO4J_PASSWORD)
 #
-# Only the console port is published to the network. The backend, Neo4j, Chroma and DynamoDB Local are bound to
+# Only the console port is published to the network. The backend, Neo4j, Chroma and DynamoDB Local (local-db
+# profile, for laptops) are bound to
 # 127.0.0.1 (for debugging on the host) and otherwise reachable only on the compose network. Chroma and DynamoDB
 # Local have no authentication, so never publish their ports.
 #
@@ -40,7 +41,10 @@ services:
     ports:
       - "127.0.0.1:8001:8000"
 
+  # DynamoDB Local, for running on a laptop. Only started with the local-db profile (COMPOSE_PROFILES=local-db, as in
+  # .env.example); on AWS the backend uses the managed DynamoDB (DYNAMODB_ENDPOINT empty) and this does not start.
   dynamodb:
+    profiles: ["local-db"]
     image: amazon/dynamodb-local:latest
     command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/home/dynamodblocal/data"]
     user: root
@@ -82,9 +86,17 @@ services:
       LOGIN: ${LOGIN:-on}
       SESSION_SECRET: ${SESSION_SECRET:-}
       SESSION_HOURS: ${SESSION_HOURS:-12}
-      # live feed: speed as a multiple of real time (1, 60, 300, 1200); LIVE_AUTOSTART=true starts it with the backend
-      LIVE_SPEED: ${LIVE_SPEED:-300}
+      # live feed, simulated from the test traffic: batches per second (1, 2, 4, 8); it starts when an analyst signs
+      # in (LIVE_AUTOSTART=true: already when the backend starts) and starts over when the data runs out
+      LIVE_SPEED: ${LIVE_SPEED:-4}
       LIVE_AUTOSTART: ${LIVE_AUTOSTART:-false}
+      LIVE_LOOP: ${LIVE_LOOP:-true}
+      # background summaries of new high-confidence incidents (LLM calls per minute at most)
+      SUMMARY_PER_MINUTE: ${SUMMARY_PER_MINUTE:-6}
+      # pause the feed when no analyst console has been open for this many seconds (0 = never)
+      LIVE_IDLE_PAUSE_S: ${LIVE_IDLE_PAUSE_S:-90}
+      # chunks an explanation is written from (chosen with scripts/eval_top_k.py)
+      RETRIEVAL_TOP_K: ${RETRIEVAL_TOP_K:-5}
       # knowledge base auto sync of CISA advisories (needs outbound HTTPS); KB_SYNC_HOURS=0 = only "Sync now"
       KB_SYNC_HOURS: ${KB_SYNC_HOURS:-6}
       KB_SYNC_FEEDS: ${KB_SYNC_FEEDS:-https://www.cisa.gov/cybersecurity-advisories/cybersecurity-advisories.xml}
@@ -104,6 +116,7 @@ services:
         condition: service_started
       dynamodb:
         condition: service_started
+        required: false        # not started on AWS (no local-db profile); needs Docker Compose 2.20 or later
 
   frontend:
     build:

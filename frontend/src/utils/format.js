@@ -9,6 +9,13 @@ export function hhmm(iso) {
   return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
+/** "22:05:13": arrival times on the live feed (several batches arrive per second at x4). */
+export function hms(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+}
+
 export function shortDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -18,22 +25,23 @@ export function shortDate(iso) {
 export function dateTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}, ${hhmm(iso)} UTC`;
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}, ${hms(iso)} UTC`;
 }
 
-/** "May 30, 15:50–16:25 UTC", or with both dates when the span crosses midnight. */
+/** "Dec 3, 22:05:13–22:05:19 UTC", or with both dates when the span crosses midnight. */
 export function timeSpan(first, last) {
   if (!first) return '—';
-  if (!last || first === last) return `${shortDate(first)}, ${hhmm(first)} UTC`;
-  if (sameDay(first, last)) return `${shortDate(first)}, ${hhmm(first)}–${hhmm(last)} UTC`;
-  return `${shortDate(first)} ${hhmm(first)} – ${shortDate(last)} ${hhmm(last)} UTC`;
+  if (!last || hms(first) === hms(last)) return `${shortDate(first)}, ${hms(first)} UTC`;
+  if (sameDay(first, last)) return `${shortDate(first)}, ${hms(first)}–${hms(last)} UTC`;
+  return `${shortDate(first)} ${hms(first)} – ${shortDate(last)} ${hms(last)} UTC`;
 }
 
-/** Compact span for table cells: "15:50–16:25" or "May 23 04:40 – May 29 23:10". */
+/** Compact span for table cells: "22:05:13–22:05:19", "22:05:13", or with dates across midnight. */
 export function shortSpan(first, last) {
   if (!first) return '—';
-  if (sameDay(first, last || first)) return `${hhmm(first)}–${hhmm(last || first)}`;
-  return `${shortDate(first)} ${hhmm(first)} – ${shortDate(last)} ${hhmm(last)}`;
+  if (!last || hms(first) === hms(last)) return hms(first);
+  if (sameDay(first, last)) return `${hms(first)}–${hms(last)}`;
+  return `${shortDate(first)} ${hms(first)} – ${shortDate(last)} ${hms(last)}`;
 }
 
 export const num = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));

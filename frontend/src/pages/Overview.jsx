@@ -5,22 +5,25 @@ import { ErrorNote, SeverityChip } from '../components/badges.jsx';
 import { SearchIcon, WarnTriangle } from '../components/icons.jsx';
 import { useReplay } from '../state/ReplayContext.jsx';
 import { Bump, useFlash } from '../components/Motion.jsx';
-import { dateTime, hhmm, num, pct, plural, sameDay, shortDate } from '../utils/format.js';
+import { hms, num, pct, plural } from '../utils/format.js';
 import { byPriority, hasSeverity, isOpen, isUrgent, urgentProbability, techniqueOf } from '../utils/incidents.js';
 
-const RECENT_MS = 6 * 3600 * 1000; // the Traffic panel shows the 6 hours before the replay clock
+const RECENT = 72;   // the Traffic panel shows the latest 72 batches
 
 export default function Overview() {
-  // in review mode the Overview shows the state as of the chosen window (viewData / viewIncidents)
-  const { viewData: data, viewIncidents: incidents, error, refresh, clearError, alert, asOf } = useReplay();
+  const { data, incidents, error, refresh, clearError, alert } = useReplay();
   const navigate = useNavigate();
   const [ip, setIp] = useState('');
 
   const stats = useMemo(() => {
-    const windows = data?.windows ?? [];
-    let events = 0;
-    let attack = 0;
-    for (const w of windows) { events += w.events; attack += w.attack_edges; }
+    const windows = [...(data?.windows ?? [])].sort((a, b) => (a.batch ?? 0) - (b.batch ?? 0));
+    // totals over every batch so far (the list holds only the latest ones)
+    let events = data?.replay?.events_total;
+    let attack = data?.replay?.attack_edges_total;
+    if (events == null) {
+      events = 0; attack = 0;
+      for (const w of windows) { events += w.events; attack += w.attack_edges; }
+    }
     const open = incidents.filter(isOpen);
     const awaiting = incidents.filter((i) => i.status === 'new');
     const urgent = open.filter(isUrgent);
@@ -35,11 +38,7 @@ export default function Overview() {
     return {
       events, attack, normal: events - attack, open, awaiting, urgent, tech,
       needsReview: [...awaiting].sort(byPriority).slice(0, 6),
-      recent: (() => {
-        // Only windows in the 6 hours before the clock. After a jump, older windows from other days are left out.
-        const now = data?.replay?.window_start ? new Date(data.replay.window_start).getTime() : 0;
-        return windows.filter((w) => { const t = new Date(w.window_start).getTime(); return t <= now && t > now - RECENT_MS; });
-      })(),
+      recent: windows.slice(-RECENT),
       rated: hasSeverity(incidents),
     };
   }, [data, incidents]);
@@ -56,7 +55,7 @@ export default function Overview() {
         <header className="page-head">
           <div>
             <h1>Overview</h1>
-            <p>What detection has found so far. Updates after every window.</p>
+            <p>What detection has found so far. Updates as every batch of traffic arrives.</p>
           </div>
           <form onSubmit={onSearch} className="search">
             <label htmlFor="ip-search" className="sr-only">Search by IP</label>
@@ -106,7 +105,7 @@ export default function Overview() {
           <section className="panel" style={{ flex: '3 1 560px', minWidth: 0, paddingBottom: 6 }}>
             <div className="panel-head"><h2>Needs review</h2><Link to="/incidents">All incidents</Link></div>
             {stats.needsReview.length === 0 ? (
-              <p className="empty">{data?.replay?.window_index ? 'No incidents waiting for review.' : 'Press Start to begin detecting.'}</p>
+              <p className="empty">{data?.replay?.batch ? 'No incidents waiting for review.' : 'Press Start to begin detecting.'}</p>
             ) : (
               <div className="table-scroll">
                 <div style={{ minWidth: 640 }}>
@@ -120,7 +119,7 @@ export default function Overview() {
                       </span>
                       <span className="mono">{r.source_ip}</span>
                       <span>{plural(r.target_count, 'host')}</span>
-                      <span className="mono muted">{sameDay(r.last_seen, data?.replay?.window_start) ? hhmm(r.last_seen) : `${shortDate(r.last_seen)} ${hhmm(r.last_seen)}`}</span>
+                      <span className="mono muted">{hms(r.last_seen)}</span>
                     </Link>
                   ))}
                 </div>
@@ -129,7 +128,7 @@ export default function Overview() {
           </section>
 
           <div style={{ flex: '2 1 380px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
-            <TrafficPanel windows={stats.recent} clock={data?.replay?.window_start} alertKey={asOf ? null : alert?.key} />
+            <TrafficPanel windows={stats.recent} alertKey={alert?.key} />
             <section className="panel">
               <div className="panel-head"><h2>Unresolved incidents by technique</h2></div>
               <div className="panel-body tech-list">
@@ -151,77 +150,52 @@ export default function Overview() {
   );
 }
 
-const SLOT_MS = 5 * 60 * 1000;
-
 /** Flagged bar: red bottom part for high-confidence edges, yellow for the rest (older backends: all yellow). */
 function flaggedFill(w) {
   if (w.high_confidence_edges == null || !w.attack_edges) return 'var(--sev-medium)';
   const red = Math.round((w.high_confidence_edges / w.attack_edges) * 100);
   return `linear-gradient(to top, var(--sev-high) 0 ${red}%, var(--sev-medium) ${red}% 100%)`;
 }
-const SLOTS = RECENT_MS / SLOT_MS;   // 72 five-minute slots in 6 hours
 
-function TrafficPanel({ windows, clock, alertKey }) {
+function TrafficPanel({ windows, alertKey }) {
   const [hover, setHover] = useState(null);
   const flash = useFlash(alertKey);
 
   const t = useMemo(() => {
-    if (!clock || !windows.length) return null;
-    const end = new Date(clock).getTime();
-    const byTime = new Map(windows.map((w) => [new Date(w.window_start).getTime(), w]));
-    const slots = Array.from({ length: SLOTS }, (_, i) => {
-      const time = end - (SLOTS - 1 - i) * SLOT_MS;
-      return { time, w: byTime.get(time) };
-    });
-    // runs: consecutive slots with data, or a gap without data, so gaps can be drawn as one block
-    const runs = [];
-    for (const slot of slots) {
-      const kind = slot.w ? 'bar' : 'gap';
-      if (kind === 'gap' && runs.length && runs[runs.length - 1].kind === 'gap') runs[runs.length - 1].slots.push(slot);
-      else runs.push({ kind, slots: [slot] });
-    }
-    const present = slots.filter((x) => x.w);
-    const crossesDay = new Date(slots[0].time).getUTCDate() !== new Date(end).getUTCDate();
+    if (!windows.length) return null;
     return {
-      slots, runs, crossesDay,
-      maxN: Math.max(1, ...present.map((x) => x.w.events - x.w.attack_edges)),
-      maxA: Math.max(1, ...present.map((x) => x.w.attack_edges)),
-      avgN: Math.round(present.reduce((sum, x) => sum + x.w.events - x.w.attack_edges, 0) / Math.max(present.length, 1)),
-      missing: slots.length - present.length,
-      anyFlagged: present.some((x) => x.w.attack_edges > 0),
+      maxN: Math.max(1, ...windows.map((w) => w.events - w.attack_edges)),
+      maxA: Math.max(1, ...windows.map((w) => w.attack_edges)),
+      avgN: Math.round(windows.reduce((sum, w) => sum + w.events - w.attack_edges, 0) / windows.length),
+      anyNormal: windows.some((w) => w.events > w.attack_edges),
+      anyFlagged: windows.some((w) => w.attack_edges > 0),
     };
-  }, [windows, clock]);
+  }, [windows]);
 
-  const label = (time) => {
-    const iso = new Date(time).toISOString();
-    return t.crossesDay ? `${shortDate(iso)} ${hhmm(iso)}` : hhmm(iso);
-  };
   const lane = (value, max, color, height) => (
     <div className="bars" style={{ height }}>
-      {t.runs.map((run) => (run.kind === 'gap'
-        ? <span key={run.slots[0].time} className="gap" style={{ flex: run.slots.length }} title={`No traffic recorded ${label(run.slots[0].time)}–${label(run.slots[run.slots.length - 1].time + SLOT_MS)}`}>
-            {run.slots.length >= 8 && height > 60 && <em>no traffic recorded</em>}
-          </span>
-        : run.slots.map((x) => (
-          <span key={x.time} className="bar" style={{ flex: 1, height: `${(value(x.w) / max) * 100}%`, background: typeof color === 'function' ? color(x.w) : color, opacity: hover && hover.time !== x.time ? 0.55 : 1 }}
-            onMouseEnter={() => setHover(x)} onMouseLeave={() => setHover(null)} />
-        ))))}
+      {Array.from({ length: Math.max(0, RECENT - windows.length) }, (_, i) => <span key={`pad-${i}`} style={{ flex: 1 }} />)}
+      {windows.map((w) => (
+        <span key={w.batch} className="bar" style={{ flex: 1, height: `${(value(w) / max) * 100}%`, background: typeof color === 'function' ? color(w) : color, opacity: hover && hover.batch !== w.batch ? 0.55 : 1 }}
+          onMouseEnter={() => setHover(w)} onMouseLeave={() => setHover(null)} />
+      ))}
     </div>
   );
+  const ticks = windows.length ? [windows[0], windows[Math.floor(windows.length / 3)], windows[Math.floor((2 * windows.length) / 3)], windows[windows.length - 1]] : [];
 
   return (
     <section className={`panel${flash ? ' is-alert' : ''}`}>
-      <div className="panel-head"><h2>Traffic</h2><span className="small muted">Last 6 hours, per 5-minute window</span></div>
+      <div className="panel-head"><h2>Traffic</h2><span className="small muted">Latest {RECENT} batches, as they arrived</span></div>
       <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, position: 'relative' }}>
-        {!t ? <p className="muted">No windows processed yet.</p> : (
+        {!t ? <p className="muted">No traffic yet. Press Start on the live feed.</p> : (
           <>
             <div className="lanes-clip">
             <div className="lanes-flow">
             <div className="lane">
-              <span className="lane-head small"><span className="muted">Normal</span>{t.avgN > 0 && <span className="mono small muted">about {num(t.avgN)} {t.avgN === 1 ? 'edge' : 'edges'} per window</span>}</span>
-              {t.slots.some((x) => x.w && x.w.events > x.w.attack_edges)
+              <span className="lane-head small"><span className="muted">Normal</span>{t.avgN > 0 && <span className="mono small muted">about {num(t.avgN)} {t.avgN === 1 ? 'edge' : 'edges'} per batch</span>}</span>
+              {t.anyNormal
                 ? lane((w) => w.events - w.attack_edges, t.maxN, 'var(--normal)', 56)
-                : <p className="small muted" style={{ margin: 0, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>No normal traffic in these windows: every edge was flagged.</p>}
+                : <p className="small muted" style={{ margin: 0, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>No normal traffic in these batches: every edge was flagged.</p>}
             </div>
             <div className="lane">
               <span className="lane-head small">
@@ -229,24 +203,24 @@ function TrafficPanel({ windows, clock, alertKey }) {
                   <span style={{ color: 'var(--sev-medium)' }}><i className="key" style={{ background: 'var(--sev-medium)' }} />Flagged as attack</span>
                   <span style={{ color: 'var(--sev-high)' }}><i className="key" style={{ background: 'var(--sev-high)' }} />of which p ≥ {urgentProbability().toFixed(2)}</span>
                 </span>
-                {t.anyFlagged && <span className="mono small muted">peak {num(t.maxA)} {t.maxA === 1 ? 'edge' : 'edges'} per window</span>}
+                {t.anyFlagged && <span className="mono small muted">peak {num(t.maxA)} {t.maxA === 1 ? 'edge' : 'edges'} per batch</span>}
               </span>
               {t.anyFlagged
                 ? lane((w) => w.attack_edges, t.maxA, flaggedFill, 84)
-                : <p className="small muted" style={{ margin: 0, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>No edges flagged in these 6 hours.</p>}
+                : <p className="small muted" style={{ margin: 0, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>No edges flagged in these batches.</p>}
             </div>
             </div>
             </div>
             <div className="mono small muted" style={{ display: 'flex', justifyContent: 'space-between' }}>
-              {[0, 24, 48, SLOTS - 1].map((i) => <span key={i}>{label(t.slots[i].time)}</span>)}
+              {ticks.map((w, i) => <span key={`${w.batch}-${i}`}>{hms(w.seen_at)}</span>)}
             </div>
             <div className="traffic-readout small" aria-live="polite">
               {hover
-                ? <><span className="mono">{dateTime(new Date(hover.time).toISOString())}</span> · Normal <strong>{num(hover.w.events - hover.w.attack_edges)}</strong> · Flagged <strong style={{ color: 'var(--sev-medium)' }}>{num(hover.w.attack_edges)}</strong> edges{hover.w.high_confidence_edges != null && hover.w.attack_edges > 0 && <>, <strong style={{ color: 'var(--sev-high)' }}>{num(hover.w.high_confidence_edges)}</strong> with p ≥ {urgentProbability().toFixed(2)}</>}</>
-                : <span className="muted">Hover a bar to see that window.</span>}
+                ? <><span className="mono">{hms(hover.seen_at)} UTC</span> · Normal <strong>{num(hover.events - hover.attack_edges)}</strong> · Flagged <strong style={{ color: 'var(--sev-medium)' }}>{num(hover.attack_edges)}</strong> edges{hover.high_confidence_edges != null && hover.attack_edges > 0 && <>, <strong style={{ color: 'var(--sev-high)' }}>{num(hover.high_confidence_edges)}</strong> with p ≥ {urgentProbability().toFixed(2)}</>}</>
+                : <span className="muted">Hover a bar to see that batch.</span>}
             </div>
-            <p className="small muted" style={{ margin: 0 }} title={`Each row has its own scale. Red: edges at p ≥ ${urgentProbability().toFixed(2)}.${t.missing > 0 ? ' Shaded: no recorded traffic.' : ''}`}>
-              Rows use their own scale{t.missing > 0 ? ' · shaded: no traffic recorded' : ''}.
+            <p className="small muted" style={{ margin: 0 }} title={`Each row has its own scale. Red: edges at p ≥ ${urgentProbability().toFixed(2)}.`}>
+              Rows use their own scale. One batch is 5 minutes of network traffic.
             </p>
           </>
         )}

@@ -1,44 +1,51 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { setUrgentProbability } from '../utils/incidents.js';
+import { playAlert, readMuted, saveMuted } from '../utils/alertSound.js';
+import { useAuth } from './AuthContext.jsx';
 
-// The backend drives the live feed (GET/PUT /live): it replays the held-out test traffic one 5-minute window
-// after another, at a multiple of real time. Every console only watches: it polls GET /incidents and GET /live.
-// Review mode (asOf) is local to this console: the Overview shows the state as of a past window.
+// The backend runs the live feed (GET/PUT /live): it plays the held-out test traffic as a live stream, one batch
+// (5 minutes of traffic) after another at x1-x8 batches per second, stamps each batch with its arrival time and
+// starts over when the data runs out. Every console only watches: it polls GET /incidents and GET /live.
 
 export const SPEED_LABEL = {
-  1: '1× real time · 1 window / 5 min',
-  60: '60× · 1 window / 5 s',
-  300: '300× · 1 window / s',
-  1200: '1200× · 4 windows / s',
+  1: '×1 · 1 batch / s',
+  2: '×2 · 2 batches / s',
+  4: '×4 · 4 batches / s',
+  8: '×8 · 8 batches / s',
 };
-const POLL_RUNNING_MS = 1000;
-const POLL_FAST_MS = 400;         // 300x and faster: the clock and the bars move several times a second
+const POLL_RUNNING_MS = 400;
 const POLL_IDLE_MS = 5000;
 const POLL_LIVE_MS = 2000;
 const TOAST_MS = 8000;
-const ALERT_GAP_MS = 4000;
+const MAX_TOASTS = 3;
+const ALERT_GAP_MS = 4000;        // the Overview flash and the alert sound: at most once every few seconds
 
 const ReplayContext = createContext(null);
 
 export function ReplayProvider({ children }) {
+  // alerts (pop-ups and sound) are for analysts; an admin account gets none
+  const { role } = useAuth();
+  const alertsOn = useRef(role !== 'admin');
+  alertsOn.current = role !== 'admin';
   const [data, setData] = useState(null);        // GET /incidents response
   const [live, setLive] = useState(null);        // GET /live response
   const [error, setError] = useState(null);
   const [seenIds, setSeenIds] = useState(null);  // incidents the analyst has already been shown
-  const [asOf, setAsOf] = useState(null);        // review mode: ISO time of the window being looked at
   const [toasts, setToasts] = useState([]);
-  const [beat, setBeat] = useState(0);           // windows scored since the page opened (the live model's pulse)
-  const [alert, setAlert] = useState(null);      // the latest high-confidence attack window: { key, text }
-  const [tick, setTick] = useState(null);        // { window_start, at }: when the clock last moved, for a smooth clock
-  const lastWindow = useRef(null);
+  const [beat, setBeat] = useState(0);           // batches scored since the page opened (the live model's pulse)
+  const [alert, setAlert] = useState(null);      // the latest high-confidence attack: { key, text }
+  const [muted, setMuted] = useState(readMuted);
+  const lastBatch = useRef(null);
   const lastAlert = useRef(0);
   const known = useRef(null);                    // incident ids already known, to announce only new ones
   const busy = useRef(false);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
 
   const toast = useCallback((items) => {
     const at = Date.now();
-    setToasts((prev) => [...items.map((i, k) => ({ ...i, key: `${i.incident_id}-${at}-${k}` })), ...prev].slice(0, 3));
+    setToasts((prev) => [...items.map((i, k) => ({ ...i, key: `${i.incident_id}-${at}-${k}` })), ...prev].slice(0, MAX_TOASTS));
   }, []);
   useEffect(() => {
     if (!toasts.length) return undefined;
@@ -48,33 +55,31 @@ export function ReplayProvider({ children }) {
 
   const refresh = useCallback(async () => {
     const next = await api.listIncidents();
-    setUrgentProbability(next.high_confidence);   // before the re-render, so isUrgent uses the new level
+    setUrgentProbability(next.high_confidence);   // before the re-render, so isUrgent uses the analyst's level
     const ids = next.incidents.map((i) => i.incident_id);
     let newIncidents = [];
     if (known.current) {
       newIncidents = next.incidents.filter((i) => !known.current.has(i.incident_id));
-      if (newIncidents.length) toast(newIncidents.slice(-3).reverse());
+      // only incidents at or above the analyst's alert threshold pop up (the rest wait in the Incidents list)
+      const alerting = newIncidents.filter((i) => i.max_attack_probability >= (next.high_confidence ?? 0.8));
+      if (alerting.length && alertsOn.current) toast(alerting.slice(-MAX_TOASTS).reverse());
     }
     known.current = new Set(ids);
-    // new windows since the last poll: pulse the live model, and flash the Overview on a high-confidence attack
-    const head = next.replay?.window_start ?? null;
-    if (head !== lastWindow.current) {
-      const prevT = lastWindow.current ? Date.parse(lastWindow.current) : null;
-      const fresh = prevT != null ? (next.windows || []).filter((w) => Date.parse(w.window_start) > prevT) : [];
-      if (prevT != null && Date.parse(head) > prevT) {
-        setBeat((b) => b + Math.max(1, fresh.length));
-        // flash for a new high-confidence incident (not every flagged window), at most every few seconds
-        const level = next.high_confidence ?? 0.8;
-        const hot = newIncidents.filter((i) => i.max_attack_probability >= level)
-          .sort((x, y) => y.max_attack_probability - x.max_attack_probability)[0];
-        if (hot && Date.now() - lastAlert.current > ALERT_GAP_MS) {
-          lastAlert.current = Date.now();
-          setAlert({ key: Date.now(), text: `${hot.technique_id} ${hot.technique_name} · ${hot.source_ip}` });
-        }
+    // new batches since the last poll: pulse the live model; a new incident at or above the analyst's alert
+    // threshold flashes the Overview and plays the alert sound (at most every few seconds)
+    const head = next.replay?.batch ?? 0;
+    if (lastBatch.current != null && head > lastBatch.current) {
+      setBeat((b) => b + Math.min(50, head - lastBatch.current));
+      const level = next.high_confidence ?? 0.8;
+      const hot = newIncidents.filter((i) => i.max_attack_probability >= level)
+        .sort((x, y) => y.max_attack_probability - x.max_attack_probability)[0];
+      if (hot && Date.now() - lastAlert.current > ALERT_GAP_MS) {
+        lastAlert.current = Date.now();
+        setAlert({ key: Date.now(), text: `${hot.technique_id} ${hot.technique_name} · ${hot.source_ip}` });
+        if (!mutedRef.current && alertsOn.current) playAlert();
       }
-      lastWindow.current = head;
-      setTick(head ? { window_start: head, at: Date.now() } : null);
     }
+    lastBatch.current = head;
     setData(next);
     setSeenIds((prev) => prev ?? new Set(ids));
     return next;
@@ -87,29 +92,35 @@ export function ReplayProvider({ children }) {
     return next;
   }, []);
 
-  /** Forget what was announced, e.g. after a reset: the next refresh records incidents without toasts. */
-  const startFresh = () => { known.current = null; lastWindow.current = null; setToasts([]); setSeenIds(null); setAsOf(null); };
+  /** Forget what was announced, e.g. after a model switch: the next refresh records incidents without toasts. */
+  const startFresh = () => { known.current = null; lastBatch.current = null; setToasts([]); setSeenIds(null); };
 
-  // first load; the backend keeps its state between page loads
+  // first load; the backend keeps its state between page loads. When an analyst signs in, the live feed starts
+  // (an admin's sign-in leaves it as it is; with login off nothing starts on its own)
+  const started = useRef(false);
   useEffect(() => {
     refresh().catch((e) => setError(e.message));
-    refreshLive().catch(() => {});   // an older backend without /live: the controls still step and jump
-  }, [refresh, refreshLive]);
+    refreshLive().then((l) => {
+      if (role === 'analyst' && !started.current && l && !l.running) {
+        started.current = true;
+        api.setLive({ running: true }).then(setLive).catch(() => {});
+      }
+    }).catch(() => {});
+  }, [refresh, refreshLive, role]);
 
   // watch the feed: fast while it runs, slowly otherwise (another console may have changed something)
   const running = !!live?.running;
-  const fast = (live?.speed ?? 0) >= 300;
   useEffect(() => {
     let stop = false;
     let timer;
     // one request at a time: the next poll starts after the last answer, so a slow backend is not flooded
     const tick = async () => {
       try { await refresh(); } catch (e) { setError(e.message); }
-      if (!stop) timer = setTimeout(tick, running ? (fast ? POLL_FAST_MS : POLL_RUNNING_MS) : POLL_IDLE_MS);
+      if (!stop) timer = setTimeout(tick, running ? POLL_RUNNING_MS : POLL_IDLE_MS);
     };
-    timer = setTimeout(tick, running ? POLL_FAST_MS : POLL_IDLE_MS);
+    timer = setTimeout(tick, running ? POLL_RUNNING_MS : POLL_IDLE_MS);
     return () => { stop = true; clearTimeout(timer); };
-  }, [running, fast, refresh]);
+  }, [running, refresh]);
   useEffect(() => {
     if (!live) return undefined;
     const timer = setInterval(() => { refreshLive().catch(() => {}); }, POLL_LIVE_MS);
@@ -134,96 +145,63 @@ export function ReplayProvider({ children }) {
   const setRunning = useCallback((on) => call(async () => {
     const next = await api.setLive({ running: on });
     setLive(next);
-    if (on) setAsOf(null);
     await refresh();
     return next;
   }), [call, refresh]);
 
   const value = useMemo(() => {
-    const finished = !!live?.finished;
-    // review mode: only the windows and incidents up to the chosen time
-    const cut = asOf ? new Date(asOf).getTime() : null;
-    const viewData = data && cut != null ? {
-      ...data,
-      replay: { ...data.replay, window_start: asOf },
-      windows: data.windows.filter((w) => new Date(w.window_start).getTime() <= cut),
-    } : data;
-    const viewIncidents = (data?.incidents ?? []).filter((i) => cut == null || new Date(i.first_seen).getTime() <= cut);
+    const incidents = data?.incidents ?? [];
     return {
       data,
-      incidents: data?.incidents ?? [],
-      viewData,
-      viewIncidents,
+      incidents,
+      // kept for the pages that used the old review mode: the console always shows the live state now
+      viewData: data,
+      viewIncidents: incidents,
+      asOf: null,
       live,
       playing: running,
-      finished,
-      speed: live?.speed ?? 300,
-      speeds: live?.speeds ?? [1, 60, 300, 1200],
+      finished: !!live?.finished,
+      speed: live?.speed ?? 4,
+      speeds: live?.speeds ?? [1, 2, 4, 8],
       scenarios: live?.scenarios ?? [],
-      asOf,
       beat,
       alert,
-      tick,
       error,
+      muted,
+      /** Mute or unmute the alert sound (unmuting plays it once, so the analyst hears what it sounds like). */
+      toggleMuted: () => {
+        const next = !muted;
+        setMuted(next);
+        saveMuted(next);
+        if (!next) playAlert();
+      },
       seenIds: seenIds ?? new Set(),
       toasts,
       dismissToast: (key) => setToasts((prev) => prev.filter((t) => t.key !== key)),
       /** A short confirmation in the corner, e.g. "Live model changed to HGT". */
-      notify: (text, link) => setToasts((prev) => [{ key: `note-${Date.now()}`, note: text, ...(link || {}) }, ...prev].slice(0, 3)),
+      notify: (text, link) => setToasts((prev) => [{ key: `note-${Date.now()}`, note: text, ...(link || {}) }, ...prev].slice(0, MAX_TOASTS)),
       togglePlay: () => setRunning(!running),
       pause: () => setRunning(false),
       setSpeed: (speed) => call(async () => setLive(await api.setLive({ speed }))),
-      step: () => call(async () => {
-        if (running) setLive(await api.setLive({ running: false }));
-        setAsOf(null);
-        await api.detect();
-        await refresh();
-      }),
-      jumpTo: (windowStart) => call(async () => {
-        if (running) setLive(await api.setLive({ running: false }));
-        setAsOf(null);
-        try {
-          await api.detect({ windowStart });
-        } catch (e) {
-          // The test split has gaps; not every day starts with a recorded window.
-          if (e.status === 400) throw new Error(`No traffic was recorded at ${windowStart.replace('T', ' ').replace(':00Z', ' UTC')}. Pick another day.`);
-          throw e;
-        }
-        await refresh();
-        await refreshLive();
-      }),
-      restart: () => call(async () => {
-        await api.detect({ reset: true });
-        startFresh();
-        await refresh();
-        await refreshLive();
-      }),
       /** Skip to just before the next labelled attack of a kind and keep playing (POST /live/next-attack). */
       nextAttack: (kind) => call(async () => {
         const out = await api.nextAttack(kind);
-        setAsOf(null);
         await refresh();
         await refreshLive();
         return out;
       }),
-      /** Review mode: look at the Overview as of a past window. Pauses the feed. */
-      review: (when) => {
-        setAsOf(when);
-        if (running) setRunning(false);
-      },
-      backToLive: () => { setAsOf(null); if (!finished) setRunning(true); },
-      /** Switch the live model; the backend restarts the replay, so the new model's incidents start fresh. */
+      /** Switch the live model (admins); the backend restarts the feed, so the new model's incidents start fresh. */
       switchModel: async (id) => {
         await api.setModel(id);
         startFresh();
         await refresh();
         await refreshLive();
       },
-      markAllSeen: () => setSeenIds(new Set((data?.incidents ?? []).map((i) => i.incident_id))),
+      markAllSeen: () => setSeenIds(new Set(incidents.map((i) => i.incident_id))),
       refresh,
       clearError: () => setError(null),
     };
-  }, [data, live, running, asOf, error, seenIds, toasts, beat, alert, tick, call, refresh, refreshLive, setRunning]);
+  }, [data, live, running, error, seenIds, toasts, beat, alert, muted, call, refresh, refreshLive, setRunning]);
 
   return <ReplayContext.Provider value={value}>{children}</ReplayContext.Provider>;
 }

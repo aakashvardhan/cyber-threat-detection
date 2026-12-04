@@ -4,8 +4,11 @@ Accounts live in the incident store under a reserved partition key (DynamoDB on 
 add people, reset passwords and disable accounts without a redeploy. Only a salted scrypt hash of each password is
 kept (app.auth.hash_password).
 
-  admin     manages accounts (Users page) and does everything an analyst does
-  analyst   works on incidents, reports, the knowledge base and the live model
+  analyst   works on the live feed, incidents and reports (Overview, Incidents, Reports, My account)
+  admin     runs the system: Models, Knowledge base, Users and System status (the API also lets an admin do
+            everything an analyst does)
+
+Each account keeps its own preferences (prefs), e.g. its alert threshold.
 
 Admins add, edit (role, active / disabled), reset and delete accounts; nobody can delete or disable their own account,
 and one active admin always remains.
@@ -180,6 +183,16 @@ class UserDirectory:
                       "version": record.get("version", 1) + 1, "updated_at": now_iso(), "updated_by": name}
             self._save(record)
         return public(record)
+
+    def preference(self, name: str | None, key: str, default=None):
+        """One of the account's own settings (e.g. its alert threshold), or the default."""
+        record = self.users.get(name) if name else None
+        return (record or {}).get("prefs", {}).get(key, default)
+
+    def set_preference(self, name: str, key: str, value) -> None:
+        with self.lock:
+            record = self._require(name)
+            self._save({**record, "prefs": {**record.get("prefs", {}), key: value}})
 
     def _require(self, name: str) -> dict:
         record = self.users.get(name)

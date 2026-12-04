@@ -1,4 +1,4 @@
-// Thin client for the analyst console API (docs/api/openapi.yaml, v0.11.0).
+// Thin client for the analyst console API (docs/api/openapi.yaml, v0.12.0).
 // Development: base URL and key come from .env.local (see .env.example).
 // Docker / AWS: the bundle is built with VITE_API_BASE_URL=/api and no key; nginx adds the key server-side.
 
@@ -111,7 +111,7 @@ export const api = {
   reports: () => request('GET', '/reports'),
   report: (id) => request('GET', `/reports/${encodeURIComponent(id)}`),
   createReport: (body) => request('POST', '/reports', body),
-  /** Console settings (Settings page): the high-confidence level. */
+  /** Your alert threshold (My account): each analyst has their own. */
   settings: () => request('GET', '/settings'),
   saveSettings: (changes) => request('PUT', '/settings', changes),
   knowledgeBase: () => request('GET', '/knowledge-base'),
@@ -124,6 +124,8 @@ export const api = {
   graphNode: (id) => request('GET', `/knowledge-base/graph/nodes/${encodeURIComponent(id)}`),
   knowledgeGraph: (id) => request('GET', `/knowledge-base/${encodeURIComponent(id)}/graph`),
   health: () => request('GET', '/health'),
+  /** System status card (admins): each part of the system and whether it is working. */
+  system: () => request('GET', '/system'),
 };
 
 export const apiBaseUrl = BASE_URL;

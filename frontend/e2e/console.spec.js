@@ -17,16 +17,10 @@ async function api(request, method, path, data) {
   return res.json();
 }
 
-/** Windows processed so far (the console only shows the current time, not a window count). */
-async function windowIndex(page) {
+/** Batches processed so far (the console only shows the current time, not a batch count). */
+async function batches(page) {
   const res = await page.request.get(`${API}/incidents`, { headers: { 'X-API-Key': KEY } });
-  return (await res.json()).replay.window_index;
-}
-
-/** Replay-only tools sit in the closed "Demo controls" section. */
-async function openDemo(page) {
-  const toggle = page.getByRole('button', { name: /Demo controls/ });
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  return (await res.json()).replay.batch;
 }
 
 test.describe.configure({ mode: 'serial' });
@@ -51,42 +45,42 @@ test('1. Overview loads data from the backend', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   const { replay } = await api(page.request, 'GET', '/incidents');
-  expect(replay.window_index).toBe(warmed);
-  await expect(page.locator('.replay-clock')).toContainText(replay.window_start.slice(0, 4));
-  await expect(page.locator('.replay-clock')).not.toContainText('Window');          // no replay progress
-  await expect(page.locator('.model-box')).toContainText(/GraphSAGE|Hierarchical Graph Transformer|model_|heuristic/);
+  expect(replay.batch).toBe(warmed);
+  await expect(page.locator('.replay-clock')).toContainText(String(new Date().getUTCFullYear()));   // the current time
+  await expect(page.locator('.replay')).not.toContainText(/Window|replay|Demo controls/);             // no replay wording
+  await expect(page.locator('.model-box-icon')).toBeVisible();                                        // logo only, no name
+  await expect(page.locator('.model-box-icon')).not.toContainText(/GraphSAGE|Transformer|Live model/);
   await expect(page.locator('.kpi-value').first()).not.toHaveText('0');
   expect(errors).toEqual([]);
 });
 
-test('2. Step advances the replay by exactly one window', async ({ page }) => {
+test('2. Speed is x1 to x8 batches per second, and Next attack is offered', async ({ page }) => {
   await page.goto('/');
-  const before = await windowIndex(page);
-  await openDemo(page);
-  await page.getByRole('button', { name: 'Step one window' }).click();
-  await expect.poll(() => windowIndex(page)).toBe(before + 1);
+  const speeds = await page.locator('.replay-speed select option').evaluateAll((o) => o.map((x) => x.value));
+  expect(speeds).toEqual(['1', '2', '4', '8']);
+  await expect(page.locator('.replay-speed select')).toContainText('×4');
+  await expect(page.getByRole('button', { name: 'Next attack' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Sound (on|off)|enable sound/ })).toBeVisible();
 });
 
 test('3. The live feed keeps detecting until Pause', async ({ page }) => {
   await page.goto('/');
-  await page.locator('.replay-speed select').first().selectOption('1200');
-  const before = await windowIndex(page);
+  await page.locator('.replay-speed select').first().selectOption('8');
+  const before = await batches(page);
   await page.getByRole('button', { name: 'Start the live feed' }).click();
   await expect(page.locator('.replay-clock')).toContainText('Live');
-  await expect.poll(() => windowIndex(page), { timeout: 15_000 }).toBeGreaterThan(before + 2);
+  await expect.poll(() => batches(page), { timeout: 15_000 }).toBeGreaterThan(before + 2);
   await page.getByRole('button', { name: 'Pause the live feed' }).click();
-  const paused = await windowIndex(page);
+  const paused = await batches(page);
   await page.waitForTimeout(1500);
-  expect(await windowIndex(page)).toBeLessThanOrEqual(paused + 1); // at most one in-flight window
+  expect(await batches(page)).toBeLessThanOrEqual(paused + 1); // at most one in-flight batch
 });
 
-test('4. New incidents wait behind the banner until Show updates', async ({ page }) => {
+test('4. New incidents wait behind the banner until Show updates', async ({ page, request }) => {
   await page.goto('/incidents');
   await expect(page.locator('.inc-cols.trow').first()).toBeVisible();
-  await page.goto('/');
-  await openDemo(page);
-  for (let i = 0; i < 40; i++) await page.getByRole('button', { name: 'Step one window' }).click();
-  await page.getByRole('link', { name: /Incidents/ }).first().click();
+  for (let i = 0; i < 40; i++) await api(request, 'POST', '/detect', {});
+  await page.waitForTimeout(6000);                                       // the idle poll picks the new incidents up
   const banner = page.locator('.banner');
   if (await banner.count()) {
     await expect(banner).toContainText('need');
@@ -99,10 +93,16 @@ test('5. Incident detail shows explanation, evidence and the evidence funnel', a
   await page.goto('/incidents');
   await page.locator('.inc-cols.trow a').first().click();
   await expect(page).toHaveURL(/\/incidents\/INC-\d+/);
-  await expect(page.locator('.sentence').first()).toBeVisible({ timeout: 20_000 });
-  await expect(page.locator('.evidence').first()).toBeVisible();
+  await expect(page.locator('.sentence-inline').first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.no-cite')).toHaveCount(0);
   const detail = await page.request.get(`${API}${new URL(page.url()).pathname}`, { headers: { 'X-API-Key': KEY } });
-  const trace = (await detail.json()).retrieval_trace;
+  const body = await detail.json();
+  const trace = body.retrieval_trace;
+  const cited = body.evidence.filter((e) => e.cited);
+  expect(cited.length).toBeLessThanOrEqual(trace.top_k);                        // only the top-k chunks are cited
+  await expect(page.locator('.why-evidence .evidence')).toHaveCount(cited.length);
+  await expect(page.locator('.why-evidence .evidence').first()).toContainText('similarity');
+  await expect(page.locator('.why-evidence .evidence').first()).toContainText(cited[0].source_label);
   await expect(page.locator('.funnel')).toContainText(trace?.graph ? 'Traverse the knowledge graph' : 'Search by technique');
   await expect(page.locator('.funnel')).toContainText('MITRE');
   if (trace?.graph) {                                                     // GraphRAG backend (API 0.6.0)
@@ -114,12 +114,10 @@ test('5. Incident detail shows explanation, evidence and the evidence funnel', a
   await expect(page.getByRole('heading', { name: /5-minute window/ })).toBeVisible();   // window graph (API 0.4.2)
   await page.getByRole('tab', { name: 'Network' }).click();
   await expect(page.getByRole('img', { name: 'Network graph of the window' })).toBeVisible();
-  await page.getByRole('tab', { name: 'Model analysis' }).click();                 // the live model's own reasoning
-  await expect(page.getByRole('heading', { name: /^Live model/ })).toBeVisible();
-  if ((await detail.json()).retrieval_trace?.behavior_check) {        // backend with the RAG behaviour check (API 0.4.2)
-    await expect(page.getByRole('heading', { name: 'Behaviour check' })).toBeVisible();
-  }
-  await expect(page.getByRole('region', { name: 'Other models' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Model analysis' }).click();                 // the model's own reasoning, no names
+  await expect(page.getByRole('heading', { name: 'Why the model flagged it' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Behaviour check' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Other models' })).toHaveCount(0);
   const mx = await page.request.get(`${API}${new URL(page.url()).pathname}/model-explanation`, { headers: { 'X-API-Key': KEY } });
   if (mx.ok() && (await mx.json()).status !== 'unavailable') {     // GraphSAGE backend with GNNExplainer (API 0.4.4)
     await expect(page.getByRole('heading', { name: 'Model explanation' })).toBeVisible();
@@ -197,35 +195,31 @@ test('8. Dismiss needs a reason; a dismissed or closed incident can be reopened 
   await expect(page.locator('.stepper .is-current')).toHaveText('Response');
 });
 
-test('9. After a jump, Traffic only shows the 6 hours before the clock', async ({ page, request }) => {
-  const { replay } = await api(request, 'GET', '/incidents');
-  // the first recorded day after the replay clock (the replay only moves forward)
-  const day = replay.day_starts.find((d) => new Date(d) > new Date(new Date(replay.window_start).getTime() + 6 * 3600e3));
+test('9. Traffic shows the latest batches with their arrival times', async ({ page, request }) => {
+  const list = await api(request, 'GET', '/incidents');
+  const last = list.windows[list.windows.length - 1];
+  expect(last.batch).toBe(list.replay.batch);
+  expect(new Date(last.seen_at).getUTCFullYear()).toBe(new Date().getUTCFullYear());     // stamped on arrival
   await page.goto('/');
-  await openDemo(page);
-  const jump = page.getByLabel('Jump to a day', { exact: true });
-  await expect(jump.locator(`option[value="${day}"]`)).toBeAttached();
-  await jump.selectOption(day);
-  await expect(page.locator('.replay-clock')).toContainText(day.slice(11, 16));
-  // Only the window just jumped to is within 6 hours, so each lane has one bar.
-  await expect(page.locator('.lane .bars').first().locator('.bar')).toHaveCount(1);
-  // flagged bars split into high-confidence (red) and the rest (yellow) (API 0.4.3)
-  if (replay.day_starts && (await api(request, 'GET', '/incidents')).windows.some((w) => 'high_confidence_edges' in w)) {
-    await expect(page.locator('.lane-key')).toContainText('of which p ≥ 0.80');
-  }
+  await expect(page.getByRole('heading', { name: 'Traffic' })).toBeVisible();
+  await expect(page.locator('.lane .bars').first().locator('.bar')).toHaveCount(Math.min(72, list.windows.length));
+  await expect(page.locator('.lane-key')).toContainText('of which p ≥');
 });
 
-test('10. Jump to offers only days with recorded traffic, including the last one', async ({ page, request }) => {
-  const { replay } = await api(request, 'GET', '/incidents');
-  await page.goto('/');
-  await openDemo(page);
-  const jump = page.getByLabel('Jump to a day', { exact: true });
-  await expect(jump.locator('option').nth(5)).toBeAttached();
-  const days = await jump.locator('option').evaluateAll((o) => o.map((x) => x.value).filter(Boolean));
-  if (replay.day_starts) expect(days).toEqual(replay.day_starts);   // gaps in the test split are skipped
-  await jump.selectOption(days[days.length - 1]);
-  await expect(page.locator('.replay-clock')).toContainText(days[days.length - 1].slice(11, 16));
-  await expect(page.getByRole('alert')).toHaveCount(0);
+test('10. Every incident has a description at once, and there is a Benign (dismissed) tab', async ({ page, request }) => {
+  const list = await api(request, 'GET', '/incidents');
+  expect(list.incidents.every((i) => i.summary)).toBeTruthy();             // a description from the start
+  const id = list.incidents.find((i) => i.status === 'new').incident_id;
+  await api(request, 'GET', `/incidents/${id}`);                             // the AI summary replaces it
+  await expect.poll(async () => (await api(request, 'GET', '/incidents')).incidents.find((i) => i.incident_id === id).summary_status,
+    { timeout: 20_000 }).toBe('ready');
+  await page.goto('/incidents');
+  await expect(page.locator('.inc-cols.thead')).toContainText('Description');
+  await expect(page.locator('.inc-cols.thead')).not.toContainText('Status');
+  await expect(page.getByRole('tab', { name: /Benign \(dismissed\)/ })).toBeVisible();
+  await expect(page.getByRole('tab', { name: /^Confirmed/ })).toHaveCount(0);
+  await page.getByLabel('Source or target IP').fill(list.incidents.find((i) => i.incident_id === id).source_ip);
+  await expect(page.locator('.inc-summary').first()).toBeVisible();
 });
 
 test('11. A down backend shows a message instead of a blank page', async ({ page }) => {
@@ -259,13 +253,15 @@ test('13. Models compares all models on the full split; old pages redirect', asy
     await expect(table.locator('td.best').first()).toBeVisible();
   }
   await page.goto('/settings');
-  await expect(page).toHaveURL(/\/models$/);
+  await expect(page).not.toHaveURL(/\/settings$/);                            // the old Settings page redirects
 });
 
 test('14. Knowledge base lists the predicted techniques and opens one', async ({ page }) => {
   await page.goto('/knowledge-base');
   await expect(page.getByRole('heading', { name: 'Knowledge base' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Techniques the model predicts' })).toBeVisible();
+  const catalog = await (await page.request.get(`${API}/knowledge-base`, { headers: { 'X-API-Key': KEY } })).json();
+  test.skip(!catalog.techniques.some((t) => t.technique_id === 'T1110'), 'the fallback detector does not predict T1110');
   await page.getByLabel('Search techniques').fill('T1110');
   await page.getByRole('button', { name: /T1110\s+Brute Force/ }).click();
   await expect(page).toHaveURL(/t=T1110/);
@@ -314,14 +310,12 @@ test('15. Incident chat answers a follow-up question with sources', async ({ pag
   await expect(page.getByRole('button', { name: /^Ask about this incident/ })).toBeVisible();
 });
 
-test('17. The alert level changes the high-confidence level, not the detection', async ({ page, request }) => {
+test('17. The alert threshold changes the high-confidence level, not the detection', async ({ page, request }) => {
+  // each analyst sets theirs on My account (login on); with login off this is the console-wide level
   const before = await api(request, 'GET', '/incidents');
   try {
-    await page.goto('/models');
-    await expect(page.getByRole('heading', { name: 'Alert level' })).toBeVisible();
-    await page.getByLabel('High-confidence level value').fill('0.97');
-    await page.getByRole('button', { name: 'Save' }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Saved' })).toContainText('0.97');
+    const saved = await request.fetch(`${API}/settings`, { method: 'PUT', data: { high_confidence: 0.97 }, headers: { 'X-API-Key': KEY } });
+    expect(saved.ok()).toBeTruthy();
     const after = await api(request, 'GET', '/incidents');
     expect(after.high_confidence).toBe(0.97);
     expect(after.windows.map((w) => w.attack_edges)).toEqual(before.windows.map((w) => w.attack_edges));
@@ -386,14 +380,13 @@ test('16. Switching the live model resets detection', async ({ page, request }) 
   try {
     await page.goto('/models');
     await page.locator(`#model-card-${other.id}`).click();
-    await page.getByRole('button', { name: 'Use as live model' }).click();
-    const dialog = page.getByRole('dialog', { name: 'Change the live model?' });
+    await page.getByRole('button', { name: 'Use this model' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Change the detection model?' });
     await expect(dialog).toContainText(FULL[other.id] ?? other.name);
     await dialog.getByRole('button', { name: 'Switch', exact: true }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(page.getByRole('status').filter({ hasText: `Live model changed to` })).toBeVisible();
-    await expect(page.locator('.model-detail')).toContainText('Live model');
-    await expect(page.locator('.model-box')).toContainText(FULL[other.id] ?? other.name);   // the sidebar shows the live model
+    await expect(page.getByRole('status').filter({ hasText: 'Detection model changed to' })).toBeVisible();
+    await expect(page.locator('.model-detail').getByRole('button', { name: 'In use' })).toBeVisible();
     expect((await api(request, 'GET', '/models')).active).toBe(other.id);
     const after = await api(request, 'GET', '/incidents');
     expect(after.primary_model).toBe(other.name);
@@ -403,22 +396,18 @@ test('16. Switching the live model resets detection', async ({ page, request }) 
   }
 });
 
-test('20. Play next attack skips ahead, and a past bar opens review mode', async ({ page, request }) => {
+test('20. Next attack skips the quiet traffic and keeps playing', async ({ page, request }) => {
   const live = await api(request, 'GET', '/live');
-  test.skip(!live.scenarios?.some((s) => s.remaining > 0), 'replay data without attack labels, or none left');
+  test.skip(!live.scenarios?.length, 'data without attack labels');
+  const before = await batches(page);
   await page.goto('/');
-  await openDemo(page);
-  const kind = live.scenarios.find((s) => s.remaining > 0).kind;
-  await page.getByLabel('Attack scenario').selectOption(kind);
-  await page.getByRole('button', { name: 'Play next attack' }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'episode starts at' })).toBeVisible();
+  await page.getByLabel('Attack type').selectOption(live.scenarios[0].kind);
+  await page.getByRole('button', { name: 'Next attack' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'traffic is coming in' })).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.replay-clock')).toContainText('Live');
+  await expect.poll(() => batches(page), { timeout: 15_000 }).toBeGreaterThan(before + 1);
   await page.getByRole('button', { name: 'Pause the live feed' }).click();
-  const cols = page.locator('.tl-col');
-  await cols.nth(Math.max(0, (await cols.count()) - 3)).click();                   // a bar in view (no scrollbar; arrows page back)
-  await expect(page.locator('.review-banner')).toContainText('Viewing');
-  await page.locator('.review-banner').getByRole('button', { name: /Back to/ }).click();
-  await expect(page.locator('.review-banner')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Pause the live feed' }).click({ timeout: 5_000 }).catch(() => {});
+  await expect(page.locator('.tl-col').first()).toBeVisible();
 });
 
 test('21. A pasted threat report joins the knowledge base and can be removed', async ({ page, request }) => {

@@ -32,6 +32,18 @@ class ConsoleSettingsView(_Model):
     default_high_confidence: float
     updated_at: str | None = None
     updated_by: str | None = None
+    personal: bool | None = None          # true: this is your own threshold (saved on your account)
+
+
+class SystemComponent(_Model):
+    name: str
+    status: Literal["ok", "degraded", "off", "stopped", "error"]
+    detail: str | None = None
+
+
+class SystemStatus(_Model):
+    checked_at: str
+    components: list[SystemComponent]
 
 
 class ReportRequest(_Model):
@@ -169,10 +181,16 @@ class ReplayState(_Model):
     first_window_start: str | None = None
     last_window_start: str | None = None
     day_starts: list[str] | None = None
+    batch: int | None = None              # batches processed so far (all cycles)
+    cycle: int | None = None              # pass over the test data (the feed starts over when it runs out)
+    events_total: int | None = None       # edges scored so far (all batches)
+    attack_edges_total: int | None = None # of which flagged as attacks
 
 
 class WindowStats(_Model):
     window_start: str
+    batch: int | None = None              # arrival order: the key (a window repeats in a later cycle)
+    seen_at: str | None = None            # when the batch arrived (wall clock, shown in the console)
     events: int
     attack_edges: int
     high_confidence_edges: int | None = None   # flagged edges with attack probability >= 0.80
@@ -182,6 +200,7 @@ class EdgePreview(_Model):
     NULLABLE = frozenset({"service", "port"})
     event_id: str
     window_start: str
+    seen_at: str | None = None
     destination_ip: str
     service: str | None = None
     port: int | None = None
@@ -200,8 +219,10 @@ class IncidentSummary(_Model):
     low_confidence: bool
     target_count: int
     edge_count: int
-    first_seen: str
+    first_seen: str                       # when the incident's first batch arrived (wall clock)
     last_seen: str
+    first_window_start: str | None = None # the test data's own window times
+    last_window_start: str | None = None
     status: IncidentStatus = "new"
     technique_override: str | None = None
     mitigations_applied: list[str] = Field(default_factory=list)
@@ -209,6 +230,10 @@ class IncidentSummary(_Model):
     dismiss_reason: str | None = None
     conclusion: str | None = None
     final_report_id: str | None = None
+    summary: str | None = None            # one sentence: what happened and why it was flagged
+    summary_status: Literal["ready", "generating", "draft"] | None = None   # draft: from the record, AI summary to come
+    handled_by: str | None = None         # who closed or dismissed it
+    handled_at: str | None = None
     edges_preview: list[EdgePreview] = Field(default_factory=list)
 
 
@@ -236,6 +261,7 @@ class TacticPrediction(_Model):
 class Edge(_Model):
     event_id: str
     window_start: str
+    seen_at: str | None = None
     destination_ip: str
     attack_probability: float
     traffic_features: dict
@@ -252,6 +278,11 @@ class Evidence(_Model):
     score: float
     url: str | None = None
     origin: Literal["upload", "cisa"] | None = None   # a report added on the Knowledge base page, not CTI-HAL
+    rank: int | None = None               # cited chunks: place in the retrieval order (1 = best)
+    similarity: float | None = None       # cosine similarity between the incident query and the chunk
+    similarity_method: Literal["embedding", "lexical"] | None = None
+    source_label: str | None = None       # MITRE, Procedure, CTI-HAL, CISA, Uploaded report, CVE, Knowledge graph
+    cited: bool | None = None             # true: one of the top-k chunks the explanation is written from
 
 
 class Sentence(_Model):
@@ -270,6 +301,7 @@ class Explanation(_Model):
     mode: Literal["llm", "fallback"] | None = None
     latency_ms: int | None = None
     groundedness: float | None = None
+    summary: str | None = None            # one sentence (the Incidents list)
     sentences: list[Sentence] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
 
@@ -353,6 +385,7 @@ class RetrievalTrace(_Model):
     retriever: str | None = None
     graph: KnowledgeGraphTrace | None = None
     rerank: RerankTrace | None = None
+    cited: int | None = None              # chunks cited (at most top_k)
 
 
 class Mitigation(_Model):
@@ -472,6 +505,7 @@ class WindowGraph(_Model):
     incident_id: str
     window_start: str
     windows: list[str]
+    seen_at: dict[str, str] | None = None  # window_start -> when it arrived on the live feed
     threshold: float
     source_ip: str
     window_edge_count: int
@@ -484,6 +518,7 @@ class WindowGraph(_Model):
 class ExplainedEdge(_Model):
     event_id: str
     window_start: str
+    seen_at: str | None = None
     source_ip: str
     destination_ip: str
     attack_probability: float
@@ -671,10 +706,12 @@ class LiveStatus(_Model):
     NULLABLE = frozenset({"error"})
     running: bool
     finished: bool
-    speed: int                       # multiple of real time: 1 = one 5-minute window every 5 minutes
+    speed: int                       # batches per second (x1, x2, x4, x8); one batch = 5 minutes of test traffic
     speeds: list[int]
-    interval_s: float                # seconds between windows at this speed
+    interval_s: float                # seconds between batches at this speed
     error: str | None = None
+    batches: int | None = None       # batches processed so far
+    cycle: int | None = None         # pass over the test data
     scenarios: list[LiveScenario]
 
 

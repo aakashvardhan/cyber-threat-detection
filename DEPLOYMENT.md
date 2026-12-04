@@ -10,7 +10,7 @@ How the app runs in containers, locally and on AWS. Local setup: Jane (SJSU-130,
 | `backend` | `backend/Dockerfile` (FastAPI, GraphSAGE/HGT on CPU, GraphRAG) | 127.0.0.1:8000 | — (reads `backend/data`) |
 | `neo4j` | `neo4j:5-community` | 127.0.0.1:7474 (browser), 127.0.0.1:7687 (Bolt) | ATT&CK knowledge graph (GraphRAG) |
 | `chroma` | `infra/chroma/Dockerfile` | 127.0.0.1:8001 | Vector index of CTI / procedure / CVE text |
-| `dynamodb` | `amazon/dynamodb-local` | 127.0.0.1:8002 | Analyst edits, explanations and chats per incident (SJSU-131) |
+| `dynamodb` | `amazon/dynamodb-local` (profile `local-db`, laptops only) | 127.0.0.1:8002 | Analyst edits, explanations and chats per incident (SJSU-131). On AWS the managed DynamoDB is used and this container does not start |
 
 **How the browser reaches the API.** The console calls `/api/...` on its own origin; nginx in the `frontend` container
 adds the shared `API_KEY` and forwards the request to the backend on the compose network. The key is never in the
@@ -113,7 +113,11 @@ Compose reads `.env` in the repository root (see `.env.example`):
 | `CONSOLE_USERS` | required | The first admin account(s): `name:scrypt:<salt>:<hash>,...` made with `python backend/scripts/make_users.py jane` (a random password, stored only as a salted hash). On the first start they are created in the store (DynamoDB); after that admins add, reset and disable accounts on the Users page, new accounts get a temporary password changed at the first sign-in, and anyone can change their own password; the activity log and reports show who did what. The backend does not start without it unless `LOGIN=off` |
 | `LOGIN` | `on` | `off` turns the login page off (local development and the browser e2e tests only) |
 | `SESSION_SECRET`, `SESSION_HOURS` | from `API_KEY`, `12` | Signs the login cookie / how long a login lasts |
-| `LIVE_SPEED`, `LIVE_AUTOSTART` | `300`, `false` | Live feed on the Overview: speed as a multiple of real time (1, 60, 300 or 1200) and whether it starts with the backend. The backend replays the test traffic by itself; every console only watches |
+| `LIVE_SPEED`, `LIVE_AUTOSTART`, `LIVE_LOOP` | `4`, `false`, `true` | The live feed is simulated from the held-out test traffic: one batch (5 minutes of traffic) after another at 1, 2, 4 or 8 batches per second, each stamped with its arrival time, starting over when the data runs out. It starts when an analyst signs in (an admin's sign-in does not start it); `LIVE_AUTOSTART=true` starts it with the backend instead. Older values (60, 300, 1200) mean the default x4. Every console only watches; analysts can pause it and change the speed |
+| `SUMMARY_PER_MINUTE` | `6` | New high-confidence incidents get their one-sentence AI summary in the background, at most this many LLM calls per minute (Groq's free tier also limits tokens per minute); after a 429 the queue waits as long as Groq asks. Every incident has an instant description until then |
+| `LIVE_IDLE_PAUSE_S` | `90` | The feed pauses when no analyst console has been open for this long (closed tabs, or only admins signed in), so nothing piles up and no LLM calls are made; the next analyst who signs in starts it again. `0` = never pause |
+| `RETRIEVAL_TOP_K` | `5` | How many retrieved chunks an explanation is written from and cites. Choose it with `python scripts/eval_top_k.py` (backend folder; compares k = 1, 3, 5, 10) |
+| `COMPOSE_PROFILES` | `local-db` in `.env.example` | Laptops: also start DynamoDB Local. **Leave it out on AWS** |
 | `KB_SYNC_HOURS`, `KB_SYNC_FEEDS` | `6`, CISA advisories RSS | Knowledge base auto sync: how often to read the feeds (`0` = only the "Sync now" button) and which RSS feeds. Needs outbound HTTPS from the instance (security group egress and any proxy) |
 | `BASIC_AUTH_USER`, `BASIC_AUTH_PASSWORD` | empty | Optional extra layer: one shared login through the browser's pop-up (nginx). Normally leave empty |
 | `CONSOLE_PORT` | `8080` | Host port of the console (80 on AWS) |
@@ -121,7 +125,7 @@ Compose reads `.env` in the repository root (see `.env.example`):
 | `LLM_PROVIDER` | `groq` | `none` = explanations from the evidence only |
 | `GROQ_API_KEY` | empty | Keep it out of Git; on AWS use Secrets Manager or SSM Parameter Store |
 | `AWS_REGION` | `us-west-2` | Region for DynamoDB |
-| `DYNAMODB_ENDPOINT` | `http://dynamodb:8000` | DynamoDB Local; set it **empty** (`DYNAMODB_ENDPOINT=`) on AWS to use the real service |
+| `DYNAMODB_ENDPOINT` | `http://dynamodb:8000` | DynamoDB Local (with `COMPOSE_PROFILES=local-db`); set it **empty** (`DYNAMODB_ENDPOINT=`) on AWS to use the real service |
 | `DYNAMODB_CREATE_TABLE` | `true` | `false` if the instance role may not create tables |
 | `CORS_ORIGINS` | `http://localhost:5173` | Only for a dev server on another origin; the console itself calls `/api` on its own origin |
 | `RERANK` | `false` | Cross-encoder reranking of the evidence. Off because the LLM-judge comparison showed no gain beyond judge variance and it adds memory; `true` turns it on (no rebuild needed) |
@@ -141,7 +145,8 @@ What the app needs; the choices are Shriansh's:
   on-demand). In `.env` set `DYNAMODB_ENDPOINT=` (empty): the backend then uses the real service with the instance
   role (the compose file holds no credentials). Set `DYNAMODB_CREATE_TABLE=false` if the role cannot create tables.
   The role needs `dynamodb:DescribeTable`, `GetItem`, `Query`, `UpdateItem` (and `Scan`, `BatchWriteItem` for
-  `--clear`) on that table. The `dynamodb` (Local) container still starts but is not used.
+  `--clear`) on that table. Leave `COMPOSE_PROFILES` out of `.env`, so the `dynamodb` (Local) container does not start
+  (the compose file needs Docker Compose 2.20 or later for that; check with `docker compose version`).
 - **Secrets**: `GROQ_API_KEY`, `API_KEY`, `NEO4J_PASSWORD`, `CONSOLE_USERS` and `SESSION_SECRET` from
   Secrets Manager or SSM, written to `.env` at boot.
 - **HTTPS**: put an Application Load Balancer with an ACM certificate (or CloudFront) in front of the console port and
@@ -155,3 +160,22 @@ What the app needs; the choices are Shriansh's:
   have to call the API directly with the key in the bundle, which exposes it; don't, unless the API sits behind real
   user authentication.)
 - **Logs**: `docker compose logs`; for CloudWatch, the `awslogs` logging driver on each service.
+
+## Updating a running deployment
+
+On the instance, from the repository folder:
+
+```
+git pull
+docker compose up -d --build        # rebuilds the changed images and recreates the containers
+docker compose ps                   # all services Up; no dynamodb container on AWS
+```
+
+`docker compose restart` does not read `.env` again; after editing `.env`, use `docker compose up -d`.
+
+Accounts live in DynamoDB, so they survive updates. `CONSOLE_USERS` only creates accounts when the table has none;
+to give someone access later, an admin adds them on the Users page.
+
+**Roles.** Analysts see Overview, Incidents, Reports and My account (password and their own alert threshold). Admins
+see System status, Models, Knowledge base and Users; switching the model and changing the knowledge base answer 403
+for analysts. To try the analyst view, an admin adds an analyst account for themselves.

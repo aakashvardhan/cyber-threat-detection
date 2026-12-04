@@ -161,22 +161,28 @@ def test_incident_detail_includes_behavior_check(make_settings, stix):
     assert check["agrees_with_detector"] is (detail["technique_id"] in [c["technique_id"] for c in check["candidates"][:3]])
 
 
-def test_disagreement_is_mentioned_in_the_fallback_explanation(make_settings, stix):
-    app = create_app(make_settings(attack_stix=stix))
-    state = app.state.app_state
-    original = state.explanations.behavior.check
-
-    def disagree(features, technique):
-        result = original(features, technique)
-        return {**result, "agrees_with_detector": False,
-                "candidates": [{"technique_id": "T1110", "name": "Brute Force", "rank": 1}]}
-
-    state.explanations.behavior.check = disagree
+def test_explanation_cites_only_the_top_k_chunks(make_settings, stix):
+    """One summary sentence, a short paragraph, and citations only to the top-k chunks (E1..Ek), each with a
+    similarity score and a source label; knowledge-graph facts stay uncited."""
+    app = create_app(make_settings(attack_stix=stix, retrieval_top_k=3))
     with TestClient(app, headers={"X-API-Key": API_KEY}) as c:
         c.post("/detect", json={"window_start": iso(2)})
         incident_id = c.get("/incidents").json()["incidents"][0]["incident_id"]
-        explanation = wait_ready(c, incident_id)["explanation"]
-    assert any("T1110 (Brute Force)" in s["text"] for s in explanation["sentences"])
+        detail = wait_ready(c, incident_id)
+        listed = c.get("/incidents").json()["incidents"][0]
+    explanation, evidence = detail["explanation"], detail["evidence"]
+    cited = [e for e in evidence if e.get("cited")]
+    assert 1 <= len(cited) <= 3 and [e["evidence_id"] for e in cited] == [f"E{i}" for i in range(1, len(cited) + 1)]
+    assert all(e["rank"] == i for i, e in enumerate(cited, 1))
+    assert all(isinstance(e["similarity"], float) and e["source_label"] for e in cited)
+    assert cited[0]["source_label"] == "MITRE"
+    assert all(not e.get("cited") and e["evidence_id"].startswith("G") for e in evidence if e["source"] == "graph")
+    ids = {e["evidence_id"] for e in cited}
+    assert all(set(s["citations"]) <= ids for s in explanation["sentences"])
+    assert explanation["summary"] and listed["summary"] == explanation["summary"]
+    assert "100%" not in explanation["summary"]
+    assert listed["summary_status"] == "ready"
+    assert detail["retrieval_trace"]["top_k"] == 3
 
 
 # ---------------------------------------------------------------- replay period (gapped test split)
