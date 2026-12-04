@@ -1,0 +1,45 @@
+{
+  "seed": 42,
+  "max_cases": 6000,
+  "seed_k": 8,
+  "top_k": 8,
+  "graph_neighbors": 8,
+  "llm": "fine-tuned Qwen2.5-7B-Instruct (4-bit, QLoRA adapter, Unsloth)",
+  "adapter": "/content/drive/Shareddrives/298B/llm_finetune/sai_split/adapter",
+  "use_evidence": true,
+  "no_evidence_baseline": true,
+  "retrieval_source": "Sai's saved retrieval (the evidence his llama3.2 run used)",
+  "evaluated_edges": 69161,
+  "test_edges": 69161,
+  "verified_split": true,
+  "source_manifest": {
+    "train": {
+      "file": "edge_data/train_edges.parquet",
+      "sha256": "492be9717df965d5727507097a17446daa4bfa42492d6752533b7736e73a1d63",
+      "edges": 541763,
+      "windows": 20149,
+      "attacks": 43367
+    },
+    "validation": {
+      "file": "edge_data/validation_edges.parquet",
+      "sha256": "ea66631b3126ab610a20969245b937355db5869f991ead2200b21ff03d0894c7",
+      "edges": 67130,
+      "windows": 2519,
+      "attacks": 5613
+    },
+    "test": {
+      "file": "edge_data/test_edges.parquet",
+      "sha256": "2f206e33adf3de8f4c1ffe012d6a918a3de04e13c2b6418e76e51c9c664e7ce9",
+      "edges": 69161,
+      "windows": 2518,
+      "attacks": 5670
+    }
+  },
+  "python": "3.13.16",
+  "software": {
+    "numpy": "2.4.6",
+    "pandas": "2.2.3",
+    "scikit-learn": "1.6.1",
+    "pyarrow": "23.0.1"
+  }
+}
