@@ -46,6 +46,21 @@ have 1-15 test connections each. It often answers Reconnaissance where the label
 Zero-shot must run on the untrained model: after training, restart the runtime before rerunning section 8.
 For a quick end-to-end check use `PILOT = True`; for leave-one-dataset-out set `SPLIT` and `HOLD_OUT`.
 
+## Full test split and GraphRAG fusion
+
+The main scores above come from a weighted sample of 7,882 test connections, and section 6 scores tactics and techniques
+on labelled attack rows only. To compare with GraphSAGE, the Graph Transformer and the GraphRAG notebook:
+
+1. Copy `test_retrieval_arrays.npz` and `graph_retrieval_outputs.jsonl` from `notebooks/graphRAG/artifacts/` to
+   `RETRIEVAL_DIR` (default `Shareddrives/298B/llm_finetune/graphrag_retrieval`).
+2. Set `FULL_TEST = True`, restart the runtime and run all cells. The saved adapter is loaded (no training), zero-shot is
+   skipped, and all 69,161 test edges are scored with weight 1 (22,856 distinct texts). Outputs get a `_full` suffix, so
+   the sample results are kept.
+3. Section 10b scores every edge the way the graph models do: tactics or techniques on a normal edge count as false
+   positives, and macro-F1 averages over all 13 tactics and 27 techniques. It also reports binary macro- and micro-F1.
+4. Section 10c joins Sai's retrieval scores on (window, source, destination), checks that the labels agree, and scores
+   three combinations fixed in advance (`fusion_with_retrieval_full.csv`). Do not pick the best one by its test score.
+
 ## Limitations
 
 - Sai's split shuffles whole 5-minute windows, so windows of the same attack campaign can be in both the training
