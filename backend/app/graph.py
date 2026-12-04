@@ -15,9 +15,12 @@ from app.incidents import Incident, ReplayState
 from app.timeutil import iso
 
 INTERNAL_IP = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|143\.88\.)")
+# Zeek conn_state groups. RSTO/RSTR mean the connection was established and then reset, and RSTRH/SHR that
+# the target sent a SYN-ACK: the target answered (the port is open), which a half-open (SYN) scan produces.
 OUTCOMES = {
-    "no_reply": {"S0", "SH", "SHR", "OTH"},
-    "refused": {"REJ", "RSTO", "RSTR", "RSTOS0", "RSTRH"},
+    "no_reply": {"S0", "SH", "RSTOS0"},
+    "refused": {"REJ"},
+    "answered": {"RSTO", "RSTR", "RSTRH", "SHR"},
     "completed": {"SF", "S1", "S2", "S3"},
 }
 MAX_EDGES = 400

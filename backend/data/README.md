@@ -2,6 +2,20 @@
 
 Put the model artifacts here (they are git-ignored). Every file is optional; the backend uses what it finds.
 
+**For the deployed console use the team's zip** (`backend-data.zip` on the shared drive, 298B folder) and unzip it
+here as it is. It holds the files the console was tested and evaluated with: the GraphSAGE and HGT checkpoints,
+`preprocessing_objects.joblib`, `test_edges.parquet`, `model_outputs.jsonl`, `metrics.json` and `knowledge/`
+(CTI-HAL and CVE chunks). The ATT&CK lookup, mitigations and STIX file come from the demo folder in Git, and the
+procedure chunks are built from the STIX file, so they are not in the zip. Do not add `primary_predictions.parquet`
+unless you want precomputed predictions to replace GraphSAGE as the live model.
+
+Laya's full-test-split predictions (`full_test/predictions.npz` and `test_manifest.parquet` from the
+`laya_full_train` run) are added to `model_outputs.jsonl` with
+`python scripts/import_laya_predictions.py --predictions <npz> --manifest <parquet>`.
+The GraphRAG detector's predictions (`graphrag_outputs.jsonl`, plus the retrieval-only ablation
+`graph_retrieval_outputs.jsonl`, from Sai's `outputs/ollama_fast/llama3.2_3b` folder) are added with
+`python scripts/import_graphrag_predictions.py --folder <llama3.2_3b folder>`.
+
 | File | From | Used for |
 |---|---|---|
 | `test_edges.parquet` | Sai, `processed_edges/test_edges.parquet` (raw, pre-log, with IPs) | Replay traffic for `POST /detect` |

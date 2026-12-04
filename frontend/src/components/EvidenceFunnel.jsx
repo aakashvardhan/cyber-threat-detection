@@ -1,6 +1,6 @@
 import { num } from '../utils/format.js';
 
-const SOURCE_LABEL = { mitre: 'MITRE', graph: 'Graph facts', procedure: 'Procedures', cti: 'CTI-HAL', cve: 'CVE' };
+const SOURCE_LABEL = { mitre: 'MITRE', graph: 'Graph facts', procedure: 'Procedures', cti: 'Threat reports', cve: 'CVE' };
 
 /** "How the evidence was found": retrieval trace drawn as a funnel,
     from candidates searched per source, to sources kept, to cited sentences. */

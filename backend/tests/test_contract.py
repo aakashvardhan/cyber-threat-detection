@@ -32,7 +32,8 @@ def test_every_spec_operation_is_implemented(spec, make_settings):
                                   "ModelOutput", "ActivityEntry", "IncidentUpdate", "DetectRequest", "Error",
                                   "ModelInfo", "ModelList", "ModelSwitch", "KnowledgeEntry", "KnowledgeCatalog",
                                   "KnowledgeItem", "KnowledgeTechnique", "KnowledgeGraphTrace", "KnowledgeGraphNode", "KnowledgeGraphEdge", "RerankTrace",
-                                  "ChatRequest", "ChatMessage", "ChatThread"])
+                                  "ChatRequest", "ChatMessage", "ChatThread", "LiveStatus", "LiveUpdate", "NextAttack",
+                                  "AddedDocument", "KnowledgeSync", "DocumentList", "DocumentUpload", "SyncResult"])
 def test_schema_fields_match(spec, name):
     schema = spec["components"]["schemas"][name]
     model = getattr(schemas, name)

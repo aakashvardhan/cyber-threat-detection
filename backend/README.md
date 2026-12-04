@@ -13,6 +13,9 @@ set -a && source .env && set +a
 uvicorn app.main:create_app --factory --reload --port 8000
 ```
 
+Windows PowerShell: `uvicorn app.main:create_app --factory --reload --port 8000 --env-file .env`. The login page is on
+by default, so `.env` needs `CONSOLE_USERS=name:password` (or `LOGIN=off` for local development).
+
 Interactive docs: <http://localhost:8000/docs>. Every request needs the `X-API-Key` header.
 
 Python 3.10 or newer.
@@ -22,6 +25,8 @@ Python 3.10 or newer.
 | Endpoint | What it does |
 |---|---|
 | `POST /detect` | Runs the primary model on one 5-minute test window and groups attack edges into incidents (same source IP and top technique within 30 minutes). Idempotent per window; `reset` is atomic. |
+| `GET/PUT /live`, `POST /live/next-attack` | The live feed: the backend calls `/detect` by itself at a multiple of real time (1x, 60x, 300x, 1200x); "next attack" skips to just before the next labelled attack episode of a kind |
+| `GET/POST /knowledge-base/documents`, `DELETE .../{doc_id}`, `POST /knowledge-base/sync` | Threat reports added while running (upload, paste or CISA auto sync): chunked, linked to techniques, embedded and added to the knowledge graph |
 | `GET /incidents` | Replay position, per-window stats and all incident summaries |
 | `GET /incidents/{id}` | Full incident. Retrieval runs on the first call; the LLM explanation runs in the background (`status: generating`, poll until `ready`). Cached, with `stale` set when the incident grows; `?refresh_explanation=true` regenerates. |
 | `PATCH /incidents/{id}` | Status, technique override, note, applied mitigations; appends to `activity` |
@@ -38,7 +43,7 @@ The backend runs today with what is in the repo and switches to the real artifac
 | Explanations | Evidence-only sentences with citations (`mode: fallback`) | Groq (`LLM_PROVIDER=groq`) or the fine-tuned LLM behind an OpenAI-compatible server (`LLM_PROVIDER=local`) |
 | Knowledge base | ATT&CK lookup + procedure examples (built from `enterprise-attack.json` if `procedure_chunks.jsonl` is an LFS pointer) | `data/knowledge/` with `cti_chunks.jsonl` and `cve_chunks.jsonl` from the RAG notebook (shared drive, `RAG Corpus/processed`) |
 | Retrieval | Token overlap | Vector search from the RAG notebook (Chroma + all-MiniLM-L6-v2), on automatically when `chromadb` and `sentence-transformers` are installed |
-| Research tab (Models 1-5) | Primary model only | `model_outputs.jsonl` |
+| Model analysis tab (Models 1-6) | Primary model only | `model_outputs.jsonl` |
 | Metrics | `app/data/metrics.default.json` (verified numbers only) | `data/metrics.json` |
 
 `GET /health` (no key) reports which detector, replay file and LLM provider are active.
@@ -93,7 +98,7 @@ returns the same subgraph and evidence as the in-memory graph.
 
 Evaluation: `scripts/eval_graph_retrieval.py` (no LLM: does the context reach the true technique?),
 `scripts/eval_rag_judge.py --retriever graph|vector` (LLM judge), then `scripts/add_graph_rag_metrics.py`
-merges both into `metrics.json` for the Evaluation page.
+merges both into `metrics.json` for the Models page.
 
 ## Reranking and incident chat (v0.7.0)
 
@@ -142,7 +147,8 @@ rows by the detector, so edge i is row i of the window.
 
 - `GET /models`, `POST /models/active {"model": "hgt"}`: the sidebar switches the live detector between GraphSAGE
   and HGT (`transformer_best_model.pt` in `data/`, or `HGT_CHECKPOINT`). The replay restarts, since every incident
-  came from the previous model. The LLMs are listed but only run offline (Research tab).
-- `GET /metrics` feeds the Evaluation page (shared-sample and full-split tables, explanation layer, RAG ablations).
+  came from the previous model. The LLMs are listed but only run offline (Model analysis tab).
+- `GET /metrics` feeds the Models page (full-split comparison) and the Knowledge base page's RAG evaluation.
+- `PATCH /incidents/{id}` enforces the response workflow (`app/workflow.py`); closing an incident writes its final report in the background (`GET /incidents/{id}/final-report`).
 - `GET /knowledge-base` and `GET /knowledge-base/{technique_id}` feed the Knowledge base page: every ATT&CK
   technique with the procedure / CTI / CVE chunks the RAG pipeline can cite (from Chroma when vector retrieval is on).

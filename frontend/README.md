@@ -30,11 +30,13 @@ is never in the browser bundle (see DEPLOYMENT.md).
 
 | Page | Route | Status |
 |---|---|---|
-| Overview | `/` | Built. Replay controls, key numbers, needs review, traffic, techniques |
+| Overview | `/` | Built. Live feed run by the backend (speed in multiples of real time, Play next attack), rolling timeline with review mode, key numbers, needs review, traffic, techniques; new-incident notifications on every page |
 | Incidents | `/incidents` | Built. Update banner, status tabs, filters, bulk confirm/dismiss, CSV export |
-| Incident detail | `/incidents/:id` | Built. Triage, Response and Research tabs, status workflow, technique override, notes |
-| Evaluation | `/evaluation` | Built. Model comparison, RAG evaluation, metrics download |
-| Knowledge base | `/knowledge-base` | Built. ATT&CK, CTI-HAL and CVE sources |
+| Incident detail | `/incidents/:id` | Built. Attack and explanation, Model analysis and Response tabs; guided workflow (confirm, mitigations, note, contain, close with a final report), dismiss reasons, chat drawer |
+| Models | `/models` | Built. Live model cards (switch with confirmation), full-split comparison of all six models, alert level. `/evaluation` and `/settings` redirect here |
+| Knowledge base | `/knowledge-base` | Built. ATT&CK, CTI-HAL and CVE sources, how the knowledge graph is built, a Graph tab per technique, adding threat reports (upload or paste) and CISA auto sync |
+| Reports | `/reports`, `/reports/:id` | Built. Incident and summary reports (select all), saved as snapshots, printable to PDF |
+| Login | shown before the app | On by default (backend `CONSOLE_USERS`); off only with `LOGIN=off` |
 
 ## End-to-end tests
 
@@ -44,7 +46,7 @@ is never in the browser bundle (see DEPLOYMENT.md).
 
 ```bash
 npx playwright install chromium   # once
-# start the backend first, then:
+# start the backend first, with LOGIN=off (the tests do not log in), then:
 npm run test:e2e
 ```
 

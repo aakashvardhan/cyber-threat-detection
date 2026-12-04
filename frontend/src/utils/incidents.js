@@ -22,15 +22,21 @@ export const REOPEN_TO = { closed: 'investigating', dismissed: 'new' };
 
 const SEV_RANK = { high: 3, medium: 2, low: 1 };
 
-/** Probability at or above which an unrated incident counts as urgent.
-    Used only when the primary model gives no severity (API: severity is null). */
-export const URGENT_PROBABILITY = 0.8;
+/** Probability at or above which an unrated incident counts as urgent (high-confidence).
+    Used only when the primary model gives no severity (API: severity is null). The analyst sets it on the
+    Settings page; GET /incidents returns the current value (high_confidence) and the replay state applies it. */
+export const DEFAULT_URGENT_PROBABILITY = 0.8;
+let urgentLevel = DEFAULT_URGENT_PROBABILITY;
+export const urgentProbability = () => urgentLevel;
+export function setUrgentProbability(value) {
+  if (typeof value === 'number' && value >= 0.5 && value <= 0.98) urgentLevel = value;
+}
 
 export const isOpen = (inc) => !['contained', 'closed', 'dismissed'].includes(inc.status);
 
 export function isUrgent(inc) {
   if (inc.severity) return inc.severity === 'high';
-  return inc.max_attack_probability >= URGENT_PROBABILITY;
+  return inc.max_attack_probability >= urgentLevel;
 }
 
 /** Severity first, then attack probability (the API contract's rule when severity is null). */

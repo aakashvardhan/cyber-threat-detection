@@ -96,7 +96,7 @@ def test_reset_keeps_saved_edits(make_settings):
     app = create_app(make_settings())
     with TestClient(app, headers={"X-API-Key": API_KEY}) as client:
         incident_id = run_replay(client)[0]["incident_id"]
-        client.patch(f"/incidents/{incident_id}", json={"status": "closed"})
+        client.patch(f"/incidents/{incident_id}", json={"status": "closed", "correction": True, "reason": "test"})
         old = app.state.app_state.controller.state
         run_replay(client)                                   # Reset in the console replays from the start
         assert app.state.app_state.controller.state is not old            # a fresh replay was built

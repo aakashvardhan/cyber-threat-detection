@@ -75,6 +75,19 @@ services:
       AWS_REGION: ${AWS_REGION:-us-west-2}
       # the browser reaches the API through the console's /api proxy (same origin); these are for local dev servers
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      # Login page (on by default): CONSOLE_USERS="name:scrypt:<salt>:<hash>,..." from backend/scripts/make_users.py;
+      # the backend stops if it is empty
+      # unless LOGIN=off
+      CONSOLE_USERS: ${CONSOLE_USERS:-}
+      LOGIN: ${LOGIN:-on}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
+      # live feed: speed as a multiple of real time (1, 60, 300, 1200); LIVE_AUTOSTART=true starts it with the backend
+      LIVE_SPEED: ${LIVE_SPEED:-300}
+      LIVE_AUTOSTART: ${LIVE_AUTOSTART:-false}
+      # knowledge base auto sync of CISA advisories (needs outbound HTTPS); KB_SYNC_HOURS=0 = only "Sync now"
+      KB_SYNC_HOURS: ${KB_SYNC_HOURS:-6}
+      KB_SYNC_FEEDS: ${KB_SYNC_FEEDS:-https://www.cisa.gov/cybersecurity-advisories/cybersecurity-advisories.xml}
       # the ATT&CK STIX file, if it is not in backend/data/knowledge
       ATTACK_STIX: ${ATTACK_STIX:-/app/demo/2026-10-06_meeting/app/data/rag/enterprise-attack.json}
     volumes:

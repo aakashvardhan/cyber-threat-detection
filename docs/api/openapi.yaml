@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Threat Detection Console API
-  version: 0.7.1
+  version: 0.11.0
   description: |
     Backend API for the analyst console (CS/DATA 298B, Team 3).
 
@@ -9,15 +9,17 @@ info:
     - RAG + LLM run the first time an incident is opened, then the result is cached (`GET /incidents/{id}`).
     - Follow-up questions about an incident are answered from fresh retrieval with citations (`/incidents/{id}/chat`).
     - Evaluation and knowledge-base numbers are computed offline (`GET /metrics`).
-    - Filtering, sorting, charts and reports run in the browser, so no other endpoints are needed.
+    - Filtering, sorting and charts run in the browser. Reports are saved snapshots (`/reports`), and the
+      high-confidence level is a shared console setting (`/settings`).
 
     One graph model runs live (GraphSAGE by default; `POST /models/active` switches to HGT and restarts
     the replay). Outputs of every model for the Research tab are precomputed for the test split and
     returned inside `GET /incidents/{id}`; the 7B LLMs only run offline.
 
-    **Access.** Every request sends a shared demo key in the `X-API-Key` header. This keeps strangers
-    from resetting the replay, editing incidents or starting LLM jobs on the deployed demo. It is not
-    per-user login.
+    **Access.** Every request sends a shared key in the `X-API-Key` header; the console's nginx proxy adds it, so it
+    never reaches a browser. Login is opt-in: when the server sets `CONSOLE_USERS`, every endpoint except `/auth/*`
+    also needs the `console_session` cookie from `POST /auth/login` (401 `Login required` otherwise), and edits
+    and reports record the signed-in user.
 
     **Data sent to the LLM provider.** The demo uses the public UWF-ZeekData24 test split. Explanations
     may call an external LLM (Groq in the Oct 6 demo); the provider is set by `LLM_PROVIDER`
@@ -41,6 +43,12 @@ tags:
     description: Which graph model runs live
   - name: Research
     description: Offline evaluation and the knowledge base the RAG pipeline cites
+  - name: Reports
+    description: Saved investigation and summary reports (snapshots)
+  - name: Settings
+    description: Console settings shared by every user
+  - name: Auth
+    description: Opt-in login (CONSOLE_USERS)
 
 paths:
   /detect:
@@ -307,6 +315,14 @@ paths:
         and `mitigations_applied` are returned in the incident summary and detail.
         Send a new `Idempotency-Key` with each edit: a retry with the same key is not recorded twice.
         The activity log keeps the last 200 entries.
+
+        Status changes follow the response workflow (v0.10.0):
+        `new → investigating` (confirm) `→ contained` (needs a mitigation, recommended or in
+        `custom_mitigations`, and a note) `→ closed` (needs `conclusion`; starts the final report, see
+        `/incidents/{incident_id}/final-report`). Any open incident can be `dismissed` with a `reason`.
+        Reopen: `closed`/`contained → investigating`, `dismissed → new`. Any other change is a
+        correction: `correction: true` and a `reason`. A change the workflow does not allow answers 409
+        with what is missing.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -331,6 +347,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IncidentSummary'
+        '409':
+          description: The workflow does not allow this status change yet (the detail says what is missing)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '404':
           description: No incident with this ID
           content:
@@ -341,6 +363,53 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '422':
           $ref: '#/components/responses/ValidationFailed'
+
+  /incidents/{incident_id}/final-report:
+    parameters:
+      - name: incident_id
+        in: path
+        required: true
+        schema: { type: string, example: INC-0101 }
+    get:
+      tags: [Reports]
+      operationId: getFinalReport
+      summary: The final report written when the incident was closed
+      description: Poll while `status` is `writing`; `ready` gives the report ID. `none` before the incident is closed.
+      responses:
+        '200':
+          description: Final report status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FinalReportStatus' }
+        '404':
+          description: No incident with this ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Reports]
+      operationId: rewriteFinalReport
+      summary: Write the final report again (after an error)
+      responses:
+        '202':
+          description: Writing started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FinalReportStatus' }
+        '404':
+          description: No incident with this ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: The incident is not closed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /incidents/{incident_id}/chat:
     parameters:
@@ -517,6 +586,174 @@ paths:
               schema:
                 $ref: '#/components/schemas/ModelList'
 
+  /live:
+    get:
+      tags: [Replay]
+      operationId: getLive
+      summary: The backend-driven live feed
+      description: >-
+        The backend replays the held-out test traffic by itself, one 5-minute window after another, at a multiple
+        of real time; every console only watches (GET /incidents). Also lists the attack scenarios still ahead.
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Live feed state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveStatus' }
+    put:
+      tags: [Replay]
+      operationId: updateLive
+      summary: Start or pause the live feed, or change its speed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LiveUpdate' }
+      responses:
+        '400':
+          description: Unknown speed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Live feed state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveStatus' }
+
+  /live/next-attack:
+    post:
+      tags: [Replay]
+      operationId: playNextAttack
+      summary: Skip to just before the next labelled attack episode and keep playing
+      description: >-
+        Jumps to three windows before the next attack episode of `kind` ("any" or an ATT&CK tactic from the test
+        labels) and plays from there, at 60x if the feed was faster. The labels only choose where to play; the live
+        model still has to detect the attack.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NextAttackRequest' }
+      responses:
+        '400':
+          description: No labelled attacks of this kind in the replay data
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: No such attack after the current window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: Where the feed now plays from
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NextAttack' }
+
+  /knowledge-base/documents:
+    get:
+      tags: [Research]
+      operationId: listAddedDocuments
+      summary: Threat reports added to the knowledge base, and the auto sync state
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Added reports, newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentList' }
+    post:
+      tags: [Research]
+      operationId: addDocument
+      summary: Add a threat report (pasted text or a PDF, HTML, Markdown or text file as base64)
+      description: >-
+        The report is chunked, linked to ATT&CK techniques (IDs and technique names in the text), embedded into the
+        CTI collection and added to the knowledge graph as a Report node, so explanations and the incident chat can
+        cite it at once. Saved in the incident store. Detection does not change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentUpload' }
+      responses:
+        '400':
+          description: No text or file, or the file could not be decoded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Already in the knowledge base (same source link or title)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: File larger than 15 MB
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Too little text, or an unreadable PDF
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AddedDocument' }
+
+  /knowledge-base/documents/{doc_id}:
+    delete:
+      tags: [Research]
+      operationId: deleteDocument
+      summary: Remove an added report from the knowledge base
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema: { type: string, example: DOC-0001 }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such added report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '204':
+          description: Removed
+
+  /knowledge-base/sync:
+    post:
+      tags: [Research]
+      operationId: syncKnowledge
+      summary: Read the advisory feeds now (CISA by default)
+      description: Adds new advisories that mention a technique the live model can predict; the rest are skipped.
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A sync is already running
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: What the sync added
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SyncResult' }
+
   /models/active:
     post:
       tags: [Models]
@@ -552,6 +789,364 @@ paths:
               schema:
                 $ref: '#/components/schemas/ModelList'
 
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getAuthStatus
+      summary: Whether the console asks for a login, and who is signed in
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Login status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthStatus' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Sign in; sets the HttpOnly `console_session` cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 1, maxLength: 64 }
+                password: { type: string, minLength: 1, maxLength: 256, format: password }
+      responses:
+        '200':
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthStatus' }
+        '400':
+          description: Login is not enabled (CONSOLE_USERS is empty)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: Wrong user name or password (or a wrong X-API-Key)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Five wrong passwords for this name in 5 minutes; try again later
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Sign out (clears the cookie)
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Signed out
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthStatus' }
+
+  /auth/password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change your own password (also the first sign-in after a temporary one)
+      description: Needs the current password. At least 10 characters, not the old one, not containing the name. Other sessions of the account end; this one gets a new cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordChange' }
+      responses:
+        '200':
+          description: Changed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthStatus' }
+        '400':
+          description: Wrong current password, or the new one is too weak
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /users:
+    get:
+      tags: [Auth]
+      operationId: listUsers
+      summary: Console accounts (admins only; never passwords or hashes)
+      responses:
+        '200':
+          description: Accounts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserList' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      tags: [Auth]
+      operationId: createUser
+      summary: Add an account with a temporary password (returned once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserCreate' }
+      responses:
+        '201':
+          description: Added; the owner must choose a new password at the first sign-in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NewPassword' }
+        '400':
+          description: Bad name or role
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: The name is taken
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /users/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [Auth]
+      operationId: updateUser
+      summary: Change the role, or disable / enable the account (disabling ends its sessions)
+      description: You can't disable yourself or change your own role, and one active admin must remain.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsoleUser' }
+        '400':
+          description: Not allowed (yourself, or the last admin)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: No such account
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+    delete:
+      tags: [Auth]
+      operationId: deleteUser
+      summary: Delete an account (not your own, not the last active admin); its sessions end
+      responses:
+        '204':
+          description: Deleted
+        '400':
+          description: Your own account, or the last active admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: No such account
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /users/{name}/reset-password:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Auth]
+      operationId: resetUserPassword
+      summary: A new temporary password for someone else (returned once; their sessions end)
+      responses:
+        '200':
+          description: Reset
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NewPassword' }
+        '400':
+          description: Your own account (use /auth/password)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: No such account
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /settings:
+    get:
+      tags: [Settings]
+      operationId: getSettings
+      summary: The console settings (high-confidence level)
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsoleSettings' }
+    put:
+      tags: [Settings]
+      operationId: updateSettings
+      summary: Change the high-confidence level (0.50-0.98); detection itself is unchanged
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                high_confidence: { type: number, minimum: 0.5, maximum: 0.98, example: 0.9 }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '200':
+          description: Saved settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsoleSettings' }
+
+  /reports:
+    get:
+      tags: [Reports]
+      operationId: listReports
+      summary: Saved reports, newest first
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Report list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reports]
+                properties:
+                  reports:
+                    type: array
+                    items: { $ref: '#/components/schemas/ReportListItem' }
+    post:
+      tags: [Reports]
+      operationId: createReport
+      summary: Save a snapshot report of the chosen incidents
+      description: |
+        `incident`: one section per incident (1-20 `incident_ids`). `summary`: counts over `incident_ids`, or over every
+        incident of the live model; `statuses` narrows either. An incident report waits up to REPORT_WAIT_S (25 s) for
+        an explanation or a GNNExplainer result that is still running.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type]
+              properties:
+                type: { type: string, enum: [incident, summary] }
+                incident_ids: { type: array, items: { type: string }, maxItems: 2000 }
+                statuses: { type: array, items: { type: string, enum: [new, confirmed, investigating, contained, closed, dismissed] } }
+                title: { type: string, maxLength: 120 }
+      responses:
+        '201':
+          description: The saved report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+        '400':
+          description: No incidents match, an incident report without incident_ids or with more than 20, or too large to save
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: An incident ID does not exist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /reports/{report_id}:
+    get:
+      tags: [Reports]
+      operationId: getReport
+      summary: One saved report
+      parameters:
+        - name: report_id
+          in: path
+          required: true
+          schema: { type: string, example: RPT-0001 }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: The report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+
   /knowledge-base:
     get:
       tags: [Research]
@@ -567,6 +1162,82 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeCatalog'
 
+  /knowledge-base/graph/nodes:
+    get:
+      tags: [Research]
+      operationId: browseGraphNodes
+      summary: The knowledge graph's nodes of one type (a box of the source map), most linked first
+      parameters:
+        - { name: type, in: query, required: true, schema: { type: string, example: Group } }
+        - { name: q, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 300, maximum: 1000 } }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: GraphRAG is off
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: Nodes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphNodeList' }
+
+  /knowledge-base/graph/nodes/{node_id}:
+    get:
+      tags: [Research]
+      operationId: getGraphNode
+      summary: One knowledge-graph node with the techniques it links to
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string, example: G0007 } }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not in the knowledge graph
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: Node
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphNodeDetail' }
+
+  /knowledge-base/{technique_id}/graph:
+    get:
+      tags: [Research]
+      operationId: getKnowledgeTechniqueGraph
+      summary: The ATT&CK neighbourhood of one technique (Knowledge base page, Graph tab)
+      description: >-
+        Found the same way GraphRAG finds it for an incident (personalized PageRank from the technique; sub-techniques
+        are drawn on their parent), plus up to four CTI-HAL reports that describe the technique (role "report").
+      parameters:
+        - name: technique_id
+          in: path
+          required: true
+          schema: { type: string, example: T1110 }
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not in the knowledge graph, or GraphRAG is off
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '200':
+          description: Neighbourhood
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [technique_id, graph, reports]
+                properties:
+                  technique_id: { type: string, example: T1110 }
+                  graph: { $ref: '#/components/schemas/KnowledgeGraphTrace' }
+                  reports: { type: integer, description: CTI-HAL reports that describe the technique }
   /knowledge-base/{technique_id}:
     get:
       tags: [Research]
@@ -619,6 +1290,227 @@ components:
             $ref: '#/components/schemas/ValidationError'
 
   schemas:
+    GraphNodeSummary:
+      type: object
+      required: [id, name, type, techniques, links]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        type: { type: string }
+        techniques: { type: integer, description: ATT&CK techniques it links to }
+        links: { type: integer }
+        url: { type: string, nullable: true }
+        origin: { type: string, nullable: true, description: 'Report nodes: cti-hal, upload or cisa' }
+        added_at: { type: string, format: date-time, nullable: true }
+    GraphNodeList:
+      type: object
+      required: [type, total, nodes]
+      properties:
+        type: { type: string }
+        total: { type: integer }
+        nodes: { type: array, items: { $ref: '#/components/schemas/GraphNodeSummary' } }
+    GraphNodeDetail:
+      allOf:
+        - $ref: '#/components/schemas/GraphNodeSummary'
+        - type: object
+          required: [description, neighbours, technique_list]
+          properties:
+            description: { type: string }
+            neighbours: { type: object, additionalProperties: { type: integer } }
+            technique_list:
+              type: array
+              items:
+                type: object
+                required: [technique_id, name, relation]
+                properties:
+                  technique_id: { type: string }
+                  name: { type: string }
+                  relation: { type: string }
+    LiveStatus:
+      type: object
+      required: [running, finished, speed, speeds, interval_s, scenarios]
+      properties:
+        running: { type: boolean }
+        finished: { type: boolean }
+        speed: { type: integer, enum: [1, 60, 300, 1200], description: Multiple of real time (1 = one 5-minute window every 5 minutes) }
+        speeds: { type: array, items: { type: integer } }
+        interval_s: { type: number, example: 1.0 }
+        error: { type: string, nullable: true }
+        scenarios:
+          type: array
+          items:
+            type: object
+            required: [kind, remaining]
+            properties:
+              kind: { type: string, example: Credential Access }
+              remaining: { type: integer, description: Attack episodes of this kind still ahead }
+    LiveUpdate:
+      type: object
+      properties:
+        running: { type: boolean }
+        speed: { type: integer, enum: [1, 60, 300, 1200] }
+    NextAttackRequest:
+      type: object
+      properties:
+        kind: { type: string, default: any }
+    NextAttack:
+      type: object
+      required: [kind, attack_window_start, start_window_start, skipped_windows]
+      properties:
+        kind: { type: string }
+        attack_window_start: { type: string, format: date-time }
+        start_window_start: { type: string, format: date-time }
+        skipped_windows: { type: integer }
+        slowed_to: { type: integer, description: The feed was faster and now plays at this speed }
+    AddedDocument:
+      type: object
+      required: [doc_id, title, origin, added_at, added_by, techniques, model_techniques, chunk_count]
+      properties:
+        doc_id: { type: string, example: DOC-0001 }
+        title: { type: string }
+        url: { type: string, nullable: true }
+        origin: { type: string, enum: [upload, cisa] }
+        added_at: { type: string, format: date-time }
+        added_by: { type: string }
+        published: { type: string, format: date-time, nullable: true }
+        techniques: { type: array, items: { type: string }, example: [T1110.003, T1595] }
+        model_techniques: { type: array, items: { type: string }, description: Parent techniques the live model can predict }
+        chunk_count: { type: integer }
+    KnowledgeSync:
+      type: object
+      required: [enabled, feeds, every_hours]
+      properties:
+        enabled: { type: boolean }
+        feeds: { type: array, items: { type: string } }
+        every_hours: { type: number }
+        last_sync: { type: string, format: date-time, nullable: true }
+        last_error: { type: string, nullable: true }
+        last_added: { type: array, items: { type: string } }
+        running: { type: boolean }
+    DocumentList:
+      type: object
+      required: [documents, sync]
+      properties:
+        documents: { type: array, items: { $ref: '#/components/schemas/AddedDocument' } }
+        sync: { $ref: '#/components/schemas/KnowledgeSync' }
+    DocumentUpload:
+      type: object
+      description: Either text, or a file as content_base64 with its filename
+      properties:
+        title: { type: string, maxLength: 200 }
+        url: { type: string, maxLength: 500 }
+        text: { type: string }
+        filename: { type: string, example: aa26-281a.pdf }
+        content_base64: { type: string }
+    SyncResult:
+      type: object
+      required: [added, skipped, errors, sync]
+      properties:
+        added: { type: array, items: { $ref: '#/components/schemas/AddedDocument' } }
+        skipped: { type: integer }
+        errors: { type: array, items: { type: string } }
+        sync: { $ref: '#/components/schemas/KnowledgeSync' }
+    AuthStatus:
+      type: object
+      required: [login_required, user]
+      properties:
+        login_required: { type: boolean }
+        user: { type: string, nullable: true }
+        role: { type: string, enum: [admin, analyst], nullable: true }
+        must_change_password: { type: boolean, description: 'Signed in with a temporary password: every call but /auth/* answers 403 until it is changed' }
+    PasswordChange:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string, minLength: 1, maxLength: 256 }
+        new_password: { type: string, minLength: 1, maxLength: 256 }
+    ConsoleUser:
+      type: object
+      required: [name, role, status]
+      properties:
+        name: { type: string }
+        role: { type: string, enum: [admin, analyst] }
+        status: { type: string, enum: [active, disabled] }
+        must_change_password: { type: boolean }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
+        updated_at: { type: string, format: date-time }
+        updated_by: { type: string }
+        last_login: { type: string, format: date-time, nullable: true }
+    UserList:
+      type: object
+      required: [users]
+      properties:
+        users: { type: array, items: { $ref: '#/components/schemas/ConsoleUser' } }
+    UserCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$' }
+        role: { type: string, enum: [admin, analyst], default: analyst }
+    UserUpdate:
+      type: object
+      properties:
+        role: { type: string, enum: [admin, analyst] }
+        status: { type: string, enum: [active, disabled] }
+    NewPassword:
+      type: object
+      required: [user, temporary_password]
+      properties:
+        user: { $ref: '#/components/schemas/ConsoleUser' }
+        temporary_password: { type: string, description: Shown once; the owner must change it at the first sign-in }
+    ConsoleSettings:
+      type: object
+      required: [high_confidence, high_confidence_range, default_high_confidence, updated_at, updated_by]
+      properties:
+        high_confidence: { type: number, example: 0.8, description: "Unrated open incidents at or above this attack probability count as high-confidence" }
+        high_confidence_range: { type: array, items: { type: number }, example: [0.5, 0.98] }
+        default_high_confidence: { type: number, example: 0.8 }
+        updated_at: { type: string, format: date-time, nullable: true }
+        updated_by: { type: string, nullable: true }
+    ReportListItem:
+      type: object
+      required: [report_id, type, title, created_at, incident_count]
+      properties:
+        report_id: { type: string, example: RPT-0001 }
+        type: { type: string, enum: [incident, summary] }
+        kind: { type: string, enum: [draft, final], description: 'Incident reports: draft (made from the console) or final (written on close)' }
+        version: { type: integer, description: Final reports of one incident count up after a reopen }
+        superseded_by: { type: string, description: A newer final report of the same incident }
+        title: { type: string }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string, nullable: true }
+        model: { type: string }
+        incident_count: { type: integer }
+    Report:
+      type: object
+      description: A snapshot; `sections` (incident report) or `summary` (summary report) holds the content (see backend app/reports.py)
+      required: [report_id, type, title, created_at, model, threshold, high_confidence, replay, incident_count, incident_ids]
+      properties:
+        report_id: { type: string }
+        type: { type: string, enum: [incident, summary] }
+        kind: { type: string, enum: [draft, final] }
+        version: { type: integer }
+        superseded_by: { type: string }
+        title: { type: string }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string, nullable: true }
+        model: { type: string }
+        threshold: { type: number }
+        high_confidence: { type: number }
+        replay: { type: object, additionalProperties: true }
+        incident_count: { type: integer }
+        incident_ids: { type: array, items: { type: string } }
+        sections: { type: array, items: { type: object, additionalProperties: true } }
+        summary: { type: object, additionalProperties: true }
+    FinalReportStatus:
+      type: object
+      required: [incident_id, status]
+      properties:
+        incident_id: { type: string }
+        status: { type: string, enum: [none, writing, ready, error] }
+        report_id: { type: string }
+        message: { type: string }
     ValidationError:
       type: object
       required: [detail]
@@ -748,6 +1640,13 @@ components:
           type: array
           description: Mitigation IDs marked as applied (PATCH endpoint only)
           items: { type: string }
+        custom_mitigations:
+          type: array
+          description: The analyst's own response actions, e.g. "Block 143.88.2.10 at the firewall"
+          items: { type: string }
+        dismiss_reason: { type: string, description: Why the incident was dismissed as a false positive }
+        conclusion: { type: string, description: Written when the incident was closed }
+        final_report_id: { type: string, description: The latest final report (written on close) }
         edges_preview:
           type: array
           maxItems: 3
@@ -760,6 +1659,7 @@ components:
         replay: { $ref: '#/components/schemas/ReplayState' }
         primary_model: { type: string, example: model_5 }
         threshold: { type: number, description: Primary model decision threshold }
+        high_confidence: { type: number, example: 0.8, description: "The console's high-confidence level (GET/PUT /settings); high_confidence_edges are counted at it" }
         windows:
           type: array
           description: One entry per processed window (for Overview numbers and the trend chart)
@@ -827,6 +1727,7 @@ components:
         text: { type: string }
         score: { type: number }
         url: { type: string, nullable: true }
+        origin: { type: string, enum: [upload, cisa], nullable: true, description: 'Set when the passage comes from a report added on the Knowledge base page' }
 
     Sentence:
       type: object
@@ -926,7 +1827,9 @@ components:
         id: { type: string, example: G0007 }
         type: { type: string, enum: [Technique, Tactic, Group, Software, Campaign, Mitigation, DataComponent, Community, Report] }
         name: { type: string }
-        role: { type: string, enum: [seed, tactic, user, next, mitigation, data, community, alternative, history, context] }
+        role: { type: string, enum: [seed, tactic, user, next, mitigation, data, community, alternative, history, context, report] }
+        origin: { type: string, enum: [cti-hal, upload, cisa], nullable: true, description: Report nodes only }
+        added_at: { type: string, format: date-time, nullable: true, description: Report nodes added while running }
         score: { type: number, description: Personalized PageRank score }
         evidence_ids: { type: array, items: { type: string }, description: Evidence items that mention this node }
         url: { type: string, nullable: true }
@@ -1027,7 +1930,7 @@ components:
               service: { type: string, nullable: true }
               port: { type: integer, nullable: true }
               connection_state: { type: string, nullable: true, example: S0 }
-              outcome: { type: string, enum: [no_reply, refused, completed, unknown], description: "From the Zeek connection state: S0/SH/OTH = no_reply, REJ/RST* = refused, SF/S1-S3 = completed" }
+              outcome: { type: string, enum: [no_reply, refused, answered, completed, unknown], description: "From the Zeek connection state: S0/SH/RSTOS0 = no_reply, REJ = refused, RSTO/RSTR/RSTRH/SHR = answered (the target answered, then the connection was reset), SF/S1-S3 = completed, anything else (e.g. OTH) = unknown" }
               orig_bytes: { type: number }
               resp_bytes: { type: number }
               orig_packets: { type: integer }
@@ -1093,6 +1996,14 @@ components:
         mitigations_applied:
           type: array
           items: { type: string }
+        custom_mitigations:
+          type: array
+          items: { type: string }
+        reason: { type: string, description: Dismiss reason or the reason for a correction }
+        conclusion: { type: string }
+        correction: { type: boolean }
+        step: { type: string, enum: [confirm, dismiss, contain, close, reopen, correction] }
+        report_id: { type: string, description: Set on the entry that records a written final report }
 
     IncidentDetail:
       allOf:
@@ -1177,10 +2088,18 @@ components:
       properties:
         status: { $ref: '#/components/schemas/IncidentStatus' }
         technique_override: { type: string, nullable: true, description: Analyst correction of the top technique }
-        note: { type: string }
+        note: { type: string, maxLength: 2000 }
         mitigations_applied:
           type: array
+          maxItems: 50
           items: { type: string }
+        custom_mitigations:
+          type: array
+          maxItems: 20
+          items: { type: string, minLength: 1, maxLength: 200 }
+        reason: { type: string, maxLength: 300, description: Needed to dismiss, and for a correction }
+        conclusion: { type: string, maxLength: 1000, description: Needed to close }
+        correction: { type: boolean, default: false, description: Allow a status change outside the workflow (needs a reason) }
 
     ModelMetrics:
       type: object
@@ -1311,7 +2230,32 @@ components:
       type: object
       required: [retrieval, sources, techniques]
       properties:
-        retrieval: { type: string, example: vector (sentence-transformers/all-MiniLM-L6-v2) }
+        retrieval: { type: string, example: "GraphRAG over the ATT&CK knowledge graph (Neo4j), with vector search (sentence-transformers/all-MiniLM-L6-v2) for the text evidence" }
+        graph:
+          type: object
+          description: The ATT&CK knowledge graph; present only when GraphRAG is on (RETRIEVER=graph)
+          required: [store, nodes, relationships, communities]
+          properties:
+            store: { type: string, enum: [neo4j, networkx], description: networkx = held in memory }
+            nodes: { type: integer, example: 2696 }
+            relationships: { type: integer, example: 25556 }
+            communities: { type: integer, example: 18 }
+            node_types:
+              type: object
+              additionalProperties: { type: integer }
+              description: Nodes per type (Technique, Group, Software, ...), for the source map
+            relations:
+              type: array
+              description: Relationships per (source type, relation, target type), largest first
+              items:
+                type: object
+                required: [source, relation, target, count]
+                properties:
+                  source: { type: string, example: Group }
+                  relation: { type: string, example: USES }
+                  target: { type: string, example: Technique }
+                  count: { type: integer }
+            added_reports: { type: integer, description: Report nodes added on the Knowledge base page }
         sources:
           type: array
           items:
@@ -1321,6 +2265,7 @@ components:
               items: { type: integer }
               chunks: { type: integer }
               techniques_linked: { type: integer }
+              links: { type: integer, description: "mitre only: technique-mitigation pairs, sub-techniques included" }
         techniques:
           type: array
           items: { $ref: '#/components/schemas/KnowledgeEntry' }

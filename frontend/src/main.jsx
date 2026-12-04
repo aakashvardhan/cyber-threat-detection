@@ -11,13 +11,16 @@ import './styles/tokens.css';
 import './styles/app.css';
 import App from './App.jsx';
 import { ReplayProvider } from './state/ReplayContext.jsx';
+import { AuthGate } from './state/AuthContext.jsx';
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <BrowserRouter>
-      <ReplayProvider>
-        <App />
-      </ReplayProvider>
+      <AuthGate>
+        <ReplayProvider>
+          <App />
+        </ReplayProvider>
+      </AuthGate>
     </BrowserRouter>
   </StrictMode>,
 );

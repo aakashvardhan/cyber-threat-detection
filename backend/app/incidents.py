@@ -52,6 +52,10 @@ class Incident:
     status: str = "new"
     technique_override: str | None = None
     mitigations_applied: list[str] = field(default_factory=list)
+    custom_mitigations: list[str] = field(default_factory=list)   # the analyst's own actions ("Block 1.2.3.4")
+    dismiss_reason: str | None = None
+    conclusion: str | None = None                                 # written when the incident is closed
+    final_report_id: str | None = None
     activity: list[dict] = field(default_factory=list)
     # explanation state (managed by app.explain)
     explanation: dict | None = None

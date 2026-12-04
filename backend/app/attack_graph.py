@@ -158,12 +158,16 @@ class AttackGraph:
             if rid not in self.nodes:
                 self.nodes[rid] = {"id": rid, "type": "Report", "name": m.get("report_title") or report,
                                    "url": m.get("report_url"), "description": "", "apt_group": m.get("apt_group")}
+                if m.get("uploaded"):           # added on the Knowledge base page (app/library.py)
+                    self.nodes[rid].update({"uploaded": True, "added_at": m.get("added_at"), "origin": m.get("origin")})
                 group = CTI_GROUP_IDS.get(_norm(m.get("apt_group"))) or alias.get(_norm(m.get("apt_group")))
                 if group in self.nodes:
                     self.edges.append((rid, "ABOUT", group, {}))
-            target = tid if tid in self.nodes else parent_of(tid)
-            if target in self.nodes:
-                spans[(rid, target)].append({"id": c.get("id"), "text": clean(c.get("text", ""), 400)})
+            # CTI-HAL spans name one technique; an added report's chunk can mention several
+            for one in (dict.fromkeys(m.get("technique_ids") or [tid]) if m.get("uploaded") else [tid]):
+                target = one if one in self.nodes else parent_of(one)
+                if target in self.nodes:
+                    spans[(rid, target)].append({"id": c.get("id"), "text": clean(c.get("text", ""), 400)})
         for (rid, tid), items in spans.items():
             self.edges.append((rid, "DESCRIBES", tid, {"chunks": items[:12]}))
 
@@ -252,6 +256,71 @@ class AttackGraph:
         h.update(canon(sorted(self.communities)).encode())
         return h.hexdigest()
 
+    # ----- browsing (Knowledge base page: the pop-up for one node type) -----
+    def _adjacency(self) -> dict[str, list[tuple[str, str]]]:
+        adj: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for s, rel, t, _ in self.edges:
+            adj[s].append((t, rel))
+            adj[t].append((s, rel))
+        return adj
+
+    def _techniques_of(self, node_id: str, adj) -> dict[str, str]:
+        """Techniques linked to a node (relation by technique). Detection data reaches them through its strategies."""
+        out = {}
+        for other, rel in adj.get(node_id, []):
+            kind = self.nodes.get(other, {}).get("type")
+            if kind == "Technique":
+                out.setdefault(other, rel)
+            elif kind == "DetectionStrategy" and self.nodes[node_id].get("type") == "DataComponent":
+                for t, rel2 in adj.get(other, []):
+                    if self.nodes.get(t, {}).get("type") == "Technique":
+                        out.setdefault(t, "DETECTED_WITH")
+        return out
+
+    def _summary(self, node_id: str, adj) -> dict:
+        n = self.nodes[node_id]
+        report = n.get("type") == "Report"
+        techniques = self._techniques_of(node_id, adj) if n.get("type") != "Technique" else {}
+        return {"id": node_id, "name": n.get("name") or node_id, "type": n["type"],
+                "techniques": len(techniques), "links": len(adj.get(node_id, [])), "url": n.get("url"),
+                "origin": (n.get("origin") if n.get("uploaded") else "cti-hal") if report else None,
+                "added_at": n.get("added_at") if report else None}
+
+    def browse(self, node_type: str, query: str = "", limit: int = 300) -> dict:
+        adj = self._adjacency()
+        q = query.strip().lower()
+        found = [nid for nid, n in self.nodes.items() if n.get("type") == node_type
+                 and (not q or q in nid.lower() or q in str(n.get("name", "")).lower())]
+        rows = sorted((self._summary(nid, adj) for nid in found), key=lambda r: (-r["links"], r["name"]))
+        return {"type": node_type, "total": len(rows), "nodes": rows[:limit]}
+
+    def node_detail(self, node_id: str) -> dict | None:
+        if node_id not in self.nodes:
+            return None
+        adj = self._adjacency()
+        n = self.nodes[node_id]
+        techniques = self._techniques_of(node_id, adj) if n.get("type") != "Technique" else {}
+        neighbours = Counter(self.nodes[o]["type"] for o, _ in adj.get(node_id, []) if o in self.nodes)
+        listed = sorted(techniques.items(), key=lambda kv: kv[0])
+        return {**self._summary(node_id, adj), "description": n.get("description") or "",
+                "neighbours": dict(neighbours.most_common()),
+                "technique_list": [{"technique_id": t, "name": self.nodes[t].get("name", t), "relation": rel}
+                                   for t, rel in listed]}
+
+    def relation_types(self) -> list[dict]:
+        """Relationships per (source type, relation, target type), largest first."""
+        counts = Counter((self.nodes[s]["type"], rel, self.nodes[t]["type"]) for s, rel, t, _ in self.edges
+                         if s in self.nodes and t in self.nodes)
+        return [{"source": a, "relation": r, "target": b, "count": n} for (a, r, b), n in counts.most_common()]
+
+    def reports_about(self, technique_id: str) -> list[tuple[str, int]]:
+        """CTI-HAL reports that describe a technique or one of its sub-techniques, with their number of spans."""
+        found: Counter = Counter()
+        for s, rel, t, props in self.edges:
+            if rel == "DESCRIBES" and parent_of(t) == technique_id:
+                found[s] += len(props.get("chunks", [])) or 1
+        return found.most_common()
+
     def stats(self) -> dict:
         types = Counter(v["type"] for v in self.nodes.values())
         rels = Counter(rel for _, rel, _, _ in self.edges)
@@ -328,6 +397,17 @@ class NetworkXStore:
         ids |= {i.split(".")[0] for i in ids if re.match(r"T\d+\.\d+$", i)}     # parents of sub-techniques
         nodes = {i: dict(self.g.nodes[i]) for i in ids if i in self.g.nodes}
         return Subgraph(nodes, unique, self.name)
+
+    def add(self, nodes: list[dict], edges: list[tuple[str, str, str, dict]]) -> None:
+        """Add nodes and relationships while running (a report added on the Knowledge base page)."""
+        for node in nodes:
+            self.g.add_node(node["id"], **node)
+        for s, rel, t, props in edges:
+            self.g.add_edge(s, t, key=rel, rel=rel, **props)
+
+    def remove(self, node_id: str) -> None:
+        if node_id in self.g:
+            self.g.remove_node(node_id)
 
     def users(self, technique_id: str) -> set[str]:
         out = set()
@@ -434,6 +514,23 @@ class Neo4jStore:
     def _run(self, query: str, **params) -> list[dict]:
         with self.driver.session(database=self.database) as session:
             return [dict(r) for r in session.run(query, **params)]
+
+    def add(self, nodes: list[dict], edges: list[tuple[str, str, str, dict]]) -> None:
+        """Add Report nodes and their DESCRIBES / ABOUT edges while running (Knowledge base page)."""
+        for node in nodes:
+            if node["type"] not in NEO4J_LABELS:
+                raise ValueError(f"unexpected node type {node['type']}")
+            props = {k: v for k, v in node.items() if v is not None and not isinstance(v, dict)}
+            self._run(f"MERGE (e:AttackEntity {{id: $id}}) SET e += $props, e:{node['type']}", id=node["id"], props=props)
+        for s, rel, t, props in edges:
+            if not rel.replace("_", "").isalnum():
+                raise ValueError(f"unexpected relationship type {rel}")
+            flat = {k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v) for k, v in (props or {}).items()}
+            self._run(f"MATCH (a:AttackEntity {{id: $s}}) MATCH (b:AttackEntity {{id: $t}}) MERGE (a)-[r:{rel}]->(b) SET r += $props",
+                      s=s, t=t, props=flat)
+
+    def remove(self, node_id: str) -> None:
+        self._run("MATCH (e:AttackEntity {id: $id}) DETACH DELETE e", id=node_id)
 
     @staticmethod
     def _props(props: dict) -> dict:

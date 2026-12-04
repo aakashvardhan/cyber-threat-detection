@@ -36,9 +36,12 @@ from app.timeutil import iso
 
 log = logging.getLogger(__name__)
 
-ANALYST_FIELDS = ("status", "technique_override", "mitigations_applied", "activity")
+ANALYST_FIELDS = ("status", "technique_override", "mitigations_applied", "custom_mitigations", "dismiss_reason",
+                  "conclusion", "final_report_id", "activity")
 EXPLANATION_FIELDS = ("explanation", "evidence", "retrieval_trace", "cve_status")
-JSON_FIELDS = ("activity", "explanation", "evidence", "retrieval_trace", "mitigations_applied", "chat")
+# settings and report are the console settings and saved reports, kept under reserved partition keys
+JSON_FIELDS = ("activity", "explanation", "evidence", "retrieval_trace", "mitigations_applied", "custom_mitigations", "chat", "user",
+               "settings", "report", "document")
 MAX_ACTIVITY = 200
 MAX_ITEM_BYTES = 350_000         # DynamoDB's limit is 400 KB per item
 
@@ -59,6 +62,8 @@ def analyst_state(incident) -> dict:
     return {"fingerprint": fingerprint(incident), "status": incident.status,
             "technique_override": incident.technique_override,
             "mitigations_applied": list(incident.mitigations_applied),
+            "custom_mitigations": list(incident.custom_mitigations), "dismiss_reason": incident.dismiss_reason,
+            "conclusion": incident.conclusion, "final_report_id": incident.final_report_id,
             "activity": list(incident.activity)[-MAX_ACTIVITY:]}
 
 

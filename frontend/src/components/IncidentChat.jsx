@@ -1,3 +1,4 @@
+import { evidenceLabel } from '../utils/evidence.js';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { ErrorNote } from './badges.jsx';
@@ -12,7 +13,7 @@ const SUGGESTIONS = [
 
 /** "Ask about this incident": follow-up questions answered from fresh GraphRAG retrieval, with citations.
     The conversation is kept by the backend (and saved with the incident). */
-export default function IncidentChat({ incidentId }) {
+export default function IncidentChat({ incidentId, onCount, onClose }) {
   const [thread, setThread] = useState(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -25,9 +26,15 @@ export default function IncidentChat({ incidentId }) {
     return () => { live = false; };
   }, [incidentId]);
 
-  useEffect(() => { endRef.current?.scrollIntoView?.({ block: 'nearest' }); }, [thread?.messages?.length, busy]);
+  // follow the conversation only after the analyst asks something, not when the saved thread loads with the page
+  const asked = useRef(false);
+  useEffect(() => { asked.current = false; }, [incidentId]);
+  useEffect(() => {
+    if (asked.current) endRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [thread?.messages?.length, busy]);
 
   const ask = async (text) => {
+    asked.current = true;
     const message = text.trim();
     if (!message || busy) return;
     setBusy(true);
@@ -50,11 +57,16 @@ export default function IncidentChat({ incidentId }) {
   };
 
   const messages = thread?.messages || [];
+  const asked_n = messages.filter((m) => m.role === 'user').length;
+  useEffect(() => { onCount?.(asked_n); }, [asked_n, onCount]);
   return (
     <section className="panel" aria-label="Ask about this incident">
       <div className="panel-head">
         <h2>Ask about this incident</h2>
-        {messages.length > 0 && <button className="btn btn-sm btn-ghost" onClick={clear} disabled={busy}>Clear</button>}
+        <span style={{ display: 'flex', gap: 4 }}>
+          {messages.length > 0 && <button className="btn btn-sm btn-ghost" onClick={clear} disabled={busy}>Clear</button>}
+          {onClose && <button className="btn btn-sm btn-ghost" onClick={onClose} aria-label="Close the chat">×</button>}
+        </span>
       </div>
       <div className="panel-body chat">
         {thread && !thread.llm_enabled && (
@@ -76,6 +88,16 @@ export default function IncidentChat({ incidentId }) {
         </ol>
         <div ref={endRef} />
         <ErrorNote message={error} />
+        {messages.length > 0 && (() => {
+          // keep offering the suggested questions that have not been asked yet
+          const asked = new Set(messages.filter((m) => m.role === 'user').map((m) => m.text));
+          const left = SUGGESTIONS.filter((s) => !asked.has(s));
+          return left.length > 0 && (
+            <div className="chat-suggestions">
+              {left.map((s) => <button key={s} className="btn btn-sm" onClick={() => ask(s)} disabled={busy || !thread}>{s}</button>)}
+            </div>
+          );
+        })()}
         <form className="chat-form" onSubmit={(e) => { e.preventDefault(); ask(draft); }}>
           <input className="ctl" style={{ flex: 1 }} value={draft} onChange={(e) => setDraft(e.target.value)} maxLength={1000}
             placeholder="Ask a follow-up question" aria-label="Question" disabled={busy || !thread} />
@@ -115,7 +137,7 @@ function Answer({ m }) {
             <article key={e.evidence_id} className="evidence is-active">
               <div className="evidence-meta small">
                 <span className="mono" style={{ color: 'var(--accent)' }}>[{no[e.evidence_id]}]</span>
-                <span className="tag">{SOURCE_LABEL[e.source] || e.source}</span>
+                <span className="tag">{evidenceLabel(e, SOURCE_LABEL)}</span>
               </div>
               <strong>{e.url ? <a href={e.url} target="_blank" rel="noreferrer">{e.title}</a> : e.title}</strong>
               <p className="small muted clamp">{e.text}</p>

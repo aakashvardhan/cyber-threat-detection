@@ -1,4 +1,4 @@
-"""Threat Detection Console API (docs/api/openapi.yaml, v0.7.1).
+"""Threat Detection Console API (docs/api/openapi.yaml, v0.8.0).
 
 Run (from backend/): uvicorn app.main:create_app --factory --reload --port 8000
 """
@@ -11,19 +11,26 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import pandas as pd
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import schemas
 from app.config import DEMO_DATA, Settings
 from app.detectors import GRAPH_DETECTORS, Detector, graph_checkpoint, load_detector, load_graph_detector
-from app.attack_graph import AttackGraph, Neo4jStore, NetworkXStore
+from app.attack_graph import AttackGraph, Neo4jStore, NetworkXStore, parent_of
 from app.behavior import BehaviorSearch
 from app.graph_rag import GraphRetriever
+from app.library import KnowledgeLibrary, LibraryError, TechniqueLinker
+from app.live import LiveFeed
 from app.rerank import load_reranker
 from app.store import MAX_ACTIVITY, analyst_state, load_store
+from app.auth import COOKIE, LockedOut, Sessions
+from app.users import UserDirectory, UserError
 from app.chat import IncidentChat
+from app.console_settings import ConsoleSettings
+from app import workflow
+from app.reports import FinalReports, ReportError, ReportStore, build_report
 from app.explain import ExplanationManager
 from app.graph import window_graph
 from app.incidents import Incident, ReplayController, ReplayError
@@ -55,6 +62,12 @@ class AppState:
     graph_rag: GraphRetriever | None = None
     store: object | None = None        # incident store (memory or DynamoDB)
     chat: IncidentChat | None = None
+    console: ConsoleSettings | None = None      # Settings page (high-confidence level)
+    reports: ReportStore | None = None          # Reports page (saved snapshots)
+    final_reports: object | None = None         # final reports written when an incident is closed
+    live: LiveFeed | None = None                # the backend-driven live feed (Overview)
+    library: KnowledgeLibrary | None = None     # reports added on the Knowledge base page
+    graph_cache: dict = field(default_factory=dict)   # technique -> neighbourhood (Knowledge base, Graph tab)
     # Idempotency-Key of recent edits -> incident id, so a retried PATCH is recorded once (#61 review)
     seen_edits: OrderedDict = field(default_factory=OrderedDict)
 
@@ -69,16 +82,20 @@ def build_state(settings: Settings) -> AppState:
     behavior = BehaviorSearch.load(settings.attack_stix) if settings.behavior_check else BehaviorSearch(None)
     if not kb.chunks.get("procedure") and settings.attack_stix is not None:
         kb.add_chunks("procedure", procedures_from_stix(settings.attack_stix))   # procedure_chunks.jsonl missing or LFS pointer
+    store = load_store(settings)
+    library = KnowledgeLibrary(store, kb)              # reports added on the Knowledge base page join the CTI source
+    added = library.chunks()
+    if added:
+        kb.add_chunks("cti", [*kb.chunks.get("cti", []), *added])
     if settings.rag_mode in ("auto", "vector") and settings.chroma_dir is not None:
         kb.vector = VectorStore.load(settings.knowledge_dir, settings.chroma_dir, settings.embed_model,
                                      settings.attack_stix, behavior.index.docs if behavior.enabled else None,
                                      host=settings.chroma_host, port=settings.chroma_port,
-                                     wait_s=settings.chroma_wait_s)
+                                     wait_s=settings.chroma_wait_s, extra={"cti": added})
         if kb.vector is None and settings.rag_mode == "vector":
             raise RuntimeError("RAG_MODE=vector but the vector store could not be loaded (see the log above)")
         behavior.vector = kb.vector
     graph_rag = load_graph_rag(settings, kb)
-    store = load_store(settings)
     metrics = load_metrics(settings.metrics_file)
     primary = settings.primary_model_name or (
         detector.name if detector.name == "heuristic-fallback" else metrics.get("primary_model") or detector.name)
@@ -100,6 +117,23 @@ def build_state(settings: Settings) -> AppState:
     state.explanations.store = store
     state.explanations.model_name = lambda: state.detector.name
     state.chat = IncidentChat(state.explanations, store, lambda: state.detector.name)
+    state.console = ConsoleSettings(store)
+    state.reports = ReportStore(store)
+    state.final_reports = FinalReports(
+        lambda s, body, actor, **kw: build_report(s, body, actor, detail_fn=lambda st, i: incident_detail(st, i, False),
+                                                  summary_fn=incident_summary, wait_s=s.settings.report_wait_s, **kw))
+    state.live = LiveFeed(replay_data, lambda: state.controller, settings.live_speed)
+    library.graph = graph_rag
+    if graph_rag is not None:             # link reports to every ATT&CK technique in the graph, not only the lookup's
+        names = {n: {"name": v["name"]} for n, v in graph_rag.graph.nodes.items() if v.get("type") == "Technique"}
+        library.linker = TechniqueLinker({**names, **kb.techniques})
+    library.model_techniques = lambda: {str(t).split(".")[0] for t in (getattr(state.detector, "technique_classes", None) or [])}
+    library.on_change = state.graph_cache.clear
+    library.configure_sync(settings.kb_sync_feeds, settings.kb_sync_hours)
+    library.start_sync_thread()
+    state.library = library
+    if settings.live_autostart:
+        state.live.update(running=True)
     return state
 
 
@@ -125,14 +159,16 @@ def load_graph_rag(settings: Settings, kb: KnowledgeBase) -> GraphRetriever | No
 def earlier_incidents(state: AppState, incident: Incident, hours: int = 24) -> list[Incident]:
     """Incidents from the same source that ended before this one started (no look-ahead), oldest first."""
     horizon = pd.Timedelta(hours=hours)
-    earlier = [i for i in state.controller.state.incidents.values()
+    earlier = [i for i in list(state.controller.state.incidents.values())
                if i.source_ip == incident.source_ip and i.incident_id != incident.incident_id
                and i.last_window < incident.first_window and incident.first_window - i.last_window <= horizon]
     return sorted(earlier, key=lambda i: i.first_window)
 
 
-OFFLINE_MODELS = {"Mistral-7B multi-LoRA": "mistral", "Qwen2.5-7B QLoRA": "qwen", "Laya": "laya"}
-OFFLINE_NOTES = {"laya": "Compact classifier; pilot evaluation so far, per-edge predictions pending"}
+OFFLINE_MODELS = {"Mistral-7B multi-LoRA": "mistral", "Qwen2.5-7B QLoRA": "qwen", "Laya": "laya",
+                  "GraphRAG detector (Llama 3.2 3B)": "graphrag"}
+OFFLINE_NOTES = {"laya": "Text classifier, scored offline on a GPU on all 69,161 test edges; see the Research tab",
+                 "graphrag": "kNN case retrieval + Llama 3.2 3B, scored offline on all 69,161 test edges; see the Research tab"}
 
 
 def models_view(state: AppState) -> dict:
@@ -172,6 +208,8 @@ def switch_model(state: AppState, kind: str) -> dict:
                     detector.threshold = state.settings.threshold
                 state.detectors[kind] = detector
             old = state.model_explainer
+            if state.live is not None:
+                state.live.reset()               # the new model starts from the first window, stopped
             state.detector = detector
             state.controller = ReplayController(state.replay_data, detector, state.settings.incident_gap_minutes,
                                                 store=state.store)
@@ -210,6 +248,10 @@ def incident_summary(state: AppState, incident: Incident) -> dict:
         "status": incident.status,
         "technique_override": incident.technique_override,
         "mitigations_applied": list(incident.mitigations_applied),
+        "custom_mitigations": list(incident.custom_mitigations),
+        "dismiss_reason": incident.dismiss_reason,
+        "conclusion": incident.conclusion,
+        "final_report_id": incident.final_report_id,
         "edges_preview": [{"event_id": e.event_id, "window_start": iso(e.window_start),
                            "destination_ip": e.destination_ip, "service": e.service, "port": e.port,
                            "attack_probability": _round(e.attack_probability)} for e in preview],
@@ -220,7 +262,7 @@ def related_incidents(state: AppState, incident: Incident) -> list[str]:
     window = pd.Timedelta(minutes=state.settings.related_window_minutes)
     ips = {incident.source_ip} | {e.destination_ip for e in incident.edges}
     related = []
-    for other in state.controller.state.incidents.values():
+    for other in list(state.controller.state.incidents.values()):
         if other.incident_id == incident.incident_id:
             continue
         other_ips = {other.source_ip} | {e.destination_ip for e in other.edges}
@@ -274,18 +316,163 @@ def incident_detail(state: AppState, incident: Incident, refresh: bool) -> dict:
 # ------------------------------------------------------------------ app
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    app = FastAPI(title="Threat Detection Console API", version="0.7.1",
+    app = FastAPI(title="Threat Detection Console API", version="0.11.0",
                   description="Backend for the analyst console (CS/DATA 298B, Team 3).")
-    app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=False,
-                       allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allow_headers=["*"])
+    # credentials: the login cookie in local development, where the frontend (5173) and the API (8000) differ
+    app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials="*" not in settings.cors_origins,
+                       allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["*"])
     app.state.app_state = build_state(settings)
 
     def get_state(request: Request) -> AppState:
         return request.app.state.app_state
 
-    def require_key(x_api_key: str | None = Header(default=None)) -> None:
+    def actor_of(request: Request) -> str:
+        """Who made a change: the signed-in user when login is on, else "analyst"."""
+        return getattr(request.state, "user", None) or "analyst"
+
+    # accounts live in the incident store; CONSOLE_USERS creates the first admins (LOGIN=off: no accounts, no login)
+    directory = UserDirectory(app.state.app_state.store, settings.console_users) if settings.console_users else UserDirectory(None, {})
+    sessions = Sessions(directory, settings.session_secret, settings.api_key, settings.session_hours)
+    app.state.sessions = sessions
+
+    def check_key(x_api_key: str | None) -> None:
         if not hmac.compare_digest((x_api_key or "").encode(), settings.api_key.encode()):
             raise HTTPException(status_code=401, detail="Missing or wrong X-API-Key")
+
+    def require_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+        """The API key (added by the nginx proxy) and, when login is on, a valid session cookie."""
+        check_key(x_api_key)
+        if sessions.enabled:
+            account = sessions.account(request.cookies.get(COOKIE))
+            if account is None:
+                raise HTTPException(status_code=401, detail="Login required")
+            if account.get("must_change_password"):
+                raise HTTPException(status_code=403, detail="Choose a new password first")
+            request.state.user = account["name"]
+            request.state.role = account["role"]
+
+    def require_admin(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+        require_key(request, x_api_key)
+        if sessions.enabled and getattr(request.state, "role", None) != "admin":
+            raise HTTPException(status_code=403, detail="Only an admin can manage accounts")
+
+    def require_session(request: Request, x_api_key: str | None = Header(default=None)) -> dict:
+        """Signed in, even with a temporary password still to change (for /auth/password)."""
+        check_key(x_api_key)
+        account = sessions.account(request.cookies.get(COOKIE)) if sessions.enabled else None
+        if account is None:
+            raise HTTPException(status_code=401, detail="Login required")
+        return account
+
+    def status_of(account: dict | None) -> dict:
+        return {"login_required": sessions.enabled, "user": account["name"] if account else None,
+                "role": account["role"] if account else None,
+                "must_change_password": bool(account and account.get("must_change_password"))}
+
+    def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+        check_key(x_api_key)
+
+    def is_https(request: Request) -> bool:
+        return (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
+
+    @app.get("/auth/me", response_model=schemas.AuthStatus, tags=["Auth"], dependencies=[Depends(require_api_key)],
+             responses={401: {"model": schemas.Error}})
+    def auth_me(request: Request):
+        """Whether the console asks for a login, who is signed in, their role, and whether they must choose a
+        new password (after a temporary one)."""
+        return status_of(sessions.account(request.cookies.get(COOKIE)))
+
+    @app.post("/auth/login", response_model=schemas.AuthStatus, tags=["Auth"], dependencies=[Depends(require_api_key)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 429: {"model": schemas.Error}})
+    def auth_login(body: schemas.LoginRequest, request: Request, response: Response):
+        if not sessions.enabled:
+            raise HTTPException(status_code=400, detail="Login is not enabled (CONSOLE_USERS is empty)")
+        try:
+            account = sessions.check(body.username.strip(), body.password)
+        except LockedOut:
+            raise HTTPException(status_code=429, detail="Too many failed attempts; try again in 5 minutes")
+        if not account:
+            raise HTTPException(status_code=401, detail="Wrong user name or password")
+        if account.get("status") != "active":
+            raise HTTPException(status_code=403, detail="This account is disabled; ask an admin")
+        user = account["name"]
+        directory.touch(user)
+        response.set_cookie(COOKIE, sessions.issue(user), max_age=sessions.max_age, httponly=True,
+                            samesite="strict", secure=is_https(request), path="/")
+        log.info("Login: %s", user)
+        return status_of(directory.get(user))
+
+    @app.post("/auth/password", response_model=schemas.AuthStatus, tags=["Auth"],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}})
+    def change_password(body: schemas.PasswordChange, request: Request, response: Response,
+                        account: dict = Depends(require_session)):
+        """Change your own password (also the first sign-in after a temporary one). Other sessions of the account
+        end; this one gets a new cookie."""
+        try:
+            directory.set_password(account["name"], body.current_password, body.new_password)
+        except UserError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        response.set_cookie(COOKIE, sessions.issue(account["name"]), max_age=sessions.max_age, httponly=True,
+                            samesite="strict", secure=is_https(request), path="/")
+        log.info("Password changed: %s", account["name"])
+        return status_of(directory.get(account["name"]))
+
+    # ----- accounts (Users page; admins only) -----
+    def user_call(fn):
+        try:
+            return fn()
+        except UserError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @app.get("/users", response_model=schemas.UserList, tags=["Auth"], dependencies=[Depends(require_admin)],
+             responses={401: {"model": schemas.Error}, 403: {"model": schemas.Error}})
+    def list_users():
+        return {"users": directory.listing()}
+
+    @app.post("/users", response_model=schemas.NewPassword, status_code=201, tags=["Auth"],
+              dependencies=[Depends(require_admin)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                         409: {"model": schemas.Error}})
+    def create_user(body: schemas.UserCreate, request: Request):
+        """Add an account. The temporary password is in this response only; its owner must change it at sign-in."""
+        user, temp = user_call(lambda: directory.create(body.name, body.role, actor_of(request)))
+        log.info("Account %s (%s) added by %s", user["name"], user["role"], actor_of(request))
+        return {"user": user, "temporary_password": temp}
+
+    @app.post("/users/{name}/reset-password", response_model=schemas.NewPassword, tags=["Auth"],
+              dependencies=[Depends(require_admin)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                         404: {"model": schemas.Error}})
+    def reset_user_password(name: str, request: Request):
+        """A new temporary password (shown once); the account's sessions end."""
+        user, temp = user_call(lambda: directory.reset(name, actor_of(request)))
+        log.info("Password of %s reset by %s", name, actor_of(request))
+        return {"user": user, "temporary_password": temp}
+
+    @app.patch("/users/{name}", response_model=schemas.ConsoleUser, tags=["Auth"], dependencies=[Depends(require_admin)],
+               responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                          404: {"model": schemas.Error}})
+    def update_user(name: str, body: schemas.UserUpdate, request: Request):
+        """Change the role, or disable / enable the account (disabling ends its sessions)."""
+        return user_call(lambda: directory.update(name, actor_of(request), role=body.role, status=body.status))
+
+    @app.delete("/users/{name}", status_code=204, tags=["Auth"], dependencies=[Depends(require_admin)],
+                responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                           404: {"model": schemas.Error}})
+    def delete_user(name: str, request: Request):
+        """Delete an account (not your own, not the last active admin). Its sessions end at once."""
+        user_call(lambda: directory.delete(name, actor_of(request)))
+        return Response(status_code=204)
+
+    @app.post("/auth/logout", response_model=schemas.AuthStatus, tags=["Auth"], dependencies=[Depends(require_api_key)],
+              responses={401: {"model": schemas.Error}})
+    def auth_logout(request: Request, response: Response):
+        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict", secure=is_https(request))
+        return status_of(None)
+
+    @app.exception_handler(ReportError)
+    async def report_error(_: Request, exc: ReportError):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
     @app.exception_handler(ReplayError)
     async def replay_error(_: Request, exc: ReplayError):
@@ -307,13 +494,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
               responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
     def detect(body: schemas.DetectRequest | None = Body(default=None), state: AppState = Depends(get_state)):
         body = body or schemas.DetectRequest()
+        if body.reset and state.live is not None:
+            state.live.reset()
         return state.controller.detect(body.window_start, body.reset)
+
+    @app.get("/live", response_model=schemas.LiveStatus, tags=["Replay"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
+    def live_status(state: AppState = Depends(get_state)):
+        """The backend-driven live feed: running or paused, its speed (multiple of real time) and the attack
+        scenarios still ahead in the replay."""
+        return state.live.status()
+
+    @app.put("/live", response_model=schemas.LiveStatus, tags=["Replay"],
+             dependencies=[Depends(require_key)], responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}})
+    def live_update(body: schemas.LiveUpdate, state: AppState = Depends(get_state)):
+        try:
+            return state.live.update(running=body.running, speed=body.speed)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/live/next-attack", response_model=schemas.NextAttack, tags=["Replay"],
+              dependencies=[Depends(require_key)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
+    def live_next_attack(body: schemas.NextAttackRequest | None = Body(default=None), state: AppState = Depends(get_state)):
+        """Skip the quiet stretch to just before the next labelled attack episode of a kind, and keep playing.
+        The labels only pick where to play; the live model still has to detect the attack."""
+        kind = (body or schemas.NextAttackRequest()).kind
+        try:
+            return state.live.next_attack(kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/incidents", response_model=schemas.IncidentList, tags=["Incidents"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
     def list_incidents(state: AppState = Depends(get_state)):
         replay = state.controller.state
         last = replay.last_window
+        level = state.console.high_confidence
+        cut = max(state.detector.threshold, level)
+
+        def high_edges(result) -> int:
+            # counted at the current Settings level, so a change applies to windows already processed too
+            if result.probabilities is None:
+                return result.high_confidence_edges
+            return int((pd.to_numeric(pd.Series(result.probabilities), errors="coerce") >= cut).sum())
         return {
             "replay": {"window_start": iso(last),
                        "window_index": state.replay_data.window_position[last] + 1 if last is not None else 0,
@@ -323,10 +549,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        "day_starts": [iso(d) for d in state.replay_data.day_starts]},
             "primary_model": state.primary_model,
             "threshold": state.detector.threshold,
+            "high_confidence": level,
             "windows": [{"window_start": iso(w), "events": replay.results[w].events,
                          "attack_edges": replay.results[w].attack_edges,
-                         "high_confidence_edges": replay.results[w].high_confidence_edges} for w in replay.order],
-            "incidents": [incident_summary(state, i) for i in replay.incidents.values()],
+                         "high_confidence_edges": high_edges(replay.results[w])} for w in list(replay.order)],
+            # copies: the live feed thread adds windows and incidents while this runs
+            "incidents": [incident_summary(state, i) for i in list(replay.incidents.values())],
         }
 
     @app.get("/incidents/{incident_id}", response_model=schemas.IncidentDetail, tags=["Incidents"],
@@ -386,7 +614,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.patch("/incidents/{incident_id}", response_model=schemas.IncidentSummary, tags=["Incidents"],
                dependencies=[Depends(require_key)],
                responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
-    def update_incident(incident_id: str, update: schemas.IncidentUpdate, state: AppState = Depends(get_state),
+    def update_incident(incident_id: str, update: schemas.IncidentUpdate, request: Request,
+                        state: AppState = Depends(get_state),
                         idempotency_key: str | None = Header(default=None, max_length=128)):
         # the replay lock as well: a Reset waits for the edit (and loads it), or the edit applies to the new replay
         with state.edit_lock, state.controller.lock:
@@ -398,24 +627,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 while len(state.seen_edits) > 1000:
                     state.seen_edits.popitem(last=False)
             changed = update.model_fields_set
+            try:
+                step = workflow.check(incident, update) if "status" in changed else None
+            except workflow.WorkflowError as exc:
+                if idempotency_key:
+                    state.seen_edits.pop(idempotency_key, None)       # a retry after fixing it is a new edit
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
             if "status" in changed and update.status is not None:
                 incident.status = update.status
             if "technique_override" in changed:
                 incident.technique_override = update.technique_override
             if "mitigations_applied" in changed and update.mitigations_applied is not None:
                 incident.mitigations_applied = list(dict.fromkeys(update.mitigations_applied))
-            entry = {"at": now_iso(), "actor": "analyst", "status": incident.status}
+            if "custom_mitigations" in changed and update.custom_mitigations is not None:
+                incident.custom_mitigations = list(dict.fromkeys(m.strip() for m in update.custom_mitigations if m.strip()))
+            if step == "dismiss":
+                incident.dismiss_reason = (update.reason or update.note or "").strip()
+            elif step == "close":
+                incident.conclusion = update.conclusion.strip()
+            elif step == "reopen" and update.status == "new":
+                incident.dismiss_reason = None
+            entry = {"at": now_iso(), "actor": actor_of(request), "status": incident.status}
             if update.note:
                 entry["note"] = update.note
             if "technique_override" in changed:
                 entry["technique_override"] = update.technique_override
             if "mitigations_applied" in changed:
                 entry["mitigations_applied"] = incident.mitigations_applied
+            if "custom_mitigations" in changed:
+                entry["custom_mitigations"] = incident.custom_mitigations
+            if step:
+                entry["step"] = step
+            if update.reason:
+                entry["reason"] = update.reason.strip()
+            if step == "close":
+                entry["conclusion"] = incident.conclusion
+            if step == "correction":
+                entry["correction"] = True
             incident.activity.append(entry)
             del incident.activity[:-MAX_ACTIVITY]                 # bounded, so the saved item stays small
             if state.store is not None:
                 state.store.save(state.detector.name, incident.incident_id, analyst_state(incident))
+            if step == "close":
+                state.final_reports.start(state, incident, entry["actor"])
             return incident_summary(state, incident)
+
+    @app.get("/incidents/{incident_id}/final-report", response_model=schemas.FinalReportStatus, tags=["Reports"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def final_report_status(incident_id: str, state: AppState = Depends(get_state)):
+        """The final report written when the incident was closed: writing (poll), ready (report_id), error or none."""
+        incident = find(state, incident_id)
+        return {"incident_id": incident.incident_id, **state.final_reports.view(incident)}
+
+    @app.post("/incidents/{incident_id}/final-report", response_model=schemas.FinalReportStatus, status_code=202,
+              tags=["Reports"], dependencies=[Depends(require_key)],
+              responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}, 409: {"model": schemas.Error}})
+    def rewrite_final_report(incident_id: str, request: Request, state: AppState = Depends(get_state)):
+        """Write the final report again (after an error). Only for a closed incident."""
+        incident = find(state, incident_id)
+        if incident.status != "closed":
+            raise HTTPException(status_code=409, detail="Only a closed incident has a final report")
+        state.final_reports.start(state, incident, actor_of(request))
+        return {"incident_id": incident.incident_id, **state.final_reports.view(incident)}
 
     @app.get("/models", response_model=schemas.ModelList, tags=["Models"], dependencies=[Depends(require_key)],
              responses={401: {"model": schemas.Error}})
@@ -428,15 +701,158 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Switch the live detector (GraphSAGE or HGT). The replay restarts from the first window."""
         return switch_model(state, body.model)
 
+    @app.get("/reports", response_model=schemas.ReportList, tags=["Reports"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
+    def list_reports(state: AppState = Depends(get_state)):
+        return {"reports": state.reports.listing()}
+
+    @app.post("/reports", response_model=schemas.Report, status_code=201, tags=["Reports"],
+              dependencies=[Depends(require_key)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def create_report(body: schemas.ReportRequest, request: Request, state: AppState = Depends(get_state)):
+        """Save a snapshot of the chosen incidents. An incident report waits up to ~25 s for an explanation or a
+        GNNExplainer result that is still being generated."""
+        return build_report(state, body, actor_of(request),
+                            detail_fn=lambda s, i: incident_detail(s, i, False), summary_fn=incident_summary,
+                            wait_s=state.settings.report_wait_s)
+
+    @app.get("/reports/{report_id}", response_model=schemas.Report, tags=["Reports"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def get_report(report_id: str, state: AppState = Depends(get_state)):
+        report = state.reports.get(report_id.upper())
+        if report is None:
+            raise HTTPException(status_code=404, detail=f"No report with ID {report_id}")
+        return report
+
+    @app.get("/settings", response_model=schemas.ConsoleSettingsView, tags=["Settings"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
+    def get_settings(state: AppState = Depends(get_state)):
+        return state.console.view()
+
+    @app.put("/settings", response_model=schemas.ConsoleSettingsView, tags=["Settings"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 422: {"model": schemas.Error}})
+    def put_settings(body: schemas.ConsoleSettingsUpdate, request: Request, state: AppState = Depends(get_state)):
+        """Change the high-confidence level (0.50-0.98). Detection itself is unchanged: the live model's threshold
+        still decides which edges are attacks."""
+        return state.console.update(body.high_confidence, actor_of(request))
+
     @app.get("/knowledge-base", response_model=schemas.KnowledgeCatalog, tags=["Research"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
     def knowledge_catalog(state: AppState = Depends(get_state)):
         """Every ATT&CK technique with the number of procedure / CTI / CVE chunks the RAG pipeline can cite."""
         kb = state.kb
         techniques = getattr(state.detector, "technique_classes", []) or []
-        return {"retrieval": f"vector ({kb.vector.model_name})" if kb.vector else "token overlap",
+        text = f"vector search ({kb.vector.model_name})" if kb.vector else "token overlap"
+        graph = None
+        if state.graph_rag is not None:
+            stats = state.graph_rag.graph.stats()
+            graph = {"store": state.graph_rag.store.name, "nodes": stats["nodes"], "relationships": stats["edges"],
+                     "communities": stats["communities"], "node_types": stats["node_types"],
+                     "relations": state.graph_rag.graph.relation_types(),
+                     "added_reports": sum(1 for n in state.graph_rag.graph.nodes.values()
+                                          if n.get("type") == "Report" and n.get("uploaded"))}
+        retrieval = (f"GraphRAG over the ATT&CK knowledge graph ({'Neo4j' if graph['store'] == 'neo4j' else 'in memory'}), "
+                     f"with {text} for the text evidence") if graph else text
+        return {"retrieval": retrieval, "graph": graph,
                 "sources": kb.stats(sorted(set(techniques)))["sources"],
                 "techniques": kb.catalog(techniques)}
+
+    # ----- reports added while running (app/library.py); declared before /knowledge-base/{technique_id}
+    def library_error(exc: LibraryError):
+        return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    @app.get("/knowledge-base/documents", response_model=schemas.DocumentList, tags=["Research"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
+    def list_documents(state: AppState = Depends(get_state)):
+        """Threat reports added on the Knowledge base page (uploaded or synced from CISA), newest first."""
+        return {"documents": state.library.listing(), "sync": state.library.sync_status()}
+
+    @app.post("/knowledge-base/documents", response_model=schemas.AddedDocument, status_code=201, tags=["Research"],
+              dependencies=[Depends(require_key)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error},
+                         413: {"model": schemas.Error}, 415: {"model": schemas.Error}, 422: {"model": schemas.Error}})
+    def add_document(body: schemas.DocumentUpload, request: Request, state: AppState = Depends(get_state)):
+        """Add a threat report to the knowledge base: chunked, linked to ATT&CK techniques, embedded and added to the
+        knowledge graph, so explanations and the incident chat can cite it at once. Detection does not change."""
+        import base64
+        from app.library import MAX_UPLOAD_BYTES, extract_text
+        title, text = body.title, body.text
+        try:
+            if body.content_base64:
+                data = base64.b64decode(body.content_base64, validate=False)
+                if len(data) > MAX_UPLOAD_BYTES:
+                    raise LibraryError(413, f"The file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+                found, text = extract_text(body.filename or "", data)
+                title = title or found or (body.filename or "").rsplit(".", 1)[0]
+            if not text:
+                raise LibraryError(400, "Send the report as text or as a file")
+            return state.library.add(title or "", text, url=body.url, origin="upload", actor=actor_of(request))
+        except LibraryError as exc:
+            raise library_error(exc) from exc
+        except ValueError as exc:            # bad base64
+            raise HTTPException(status_code=400, detail=f"Could not read the file ({exc})") from exc
+
+    @app.delete("/knowledge-base/documents/{doc_id}", status_code=204, tags=["Research"],
+                dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def delete_document(doc_id: str, state: AppState = Depends(get_state)):
+        try:
+            state.library.delete(doc_id)
+        except LibraryError as exc:
+            raise library_error(exc) from exc
+        return Response(status_code=204)
+
+    @app.post("/knowledge-base/sync", response_model=schemas.SyncResult, tags=["Research"],
+              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
+    def sync_documents(state: AppState = Depends(get_state)):
+        """Read the advisory feeds now (CISA by default) and add new advisories about the live model's techniques."""
+        try:
+            result = state.library.run_sync()
+        except LibraryError as exc:
+            raise library_error(exc) from exc
+        return {**result, "sync": state.library.sync_status()}
+
+    @app.get("/knowledge-base/graph/nodes", response_model=schemas.GraphNodeList, tags=["Research"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def graph_nodes(type: str = Query(..., max_length=40), q: str = Query("", max_length=100),
+                    limit: int = Query(300, ge=1, le=1000), state: AppState = Depends(get_state)):
+        """The nodes of one type in the knowledge graph (Knowledge base page, a box of the source map), most linked first."""
+        if state.graph_rag is None:
+            raise HTTPException(status_code=404, detail="GraphRAG is off: there is no knowledge graph")
+        return state.graph_rag.graph.browse(type, q, limit)
+
+    @app.get("/knowledge-base/graph/nodes/{node_id}", response_model=schemas.GraphNodeDetail, tags=["Research"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def graph_node(node_id: str, state: AppState = Depends(get_state)):
+        detail = state.graph_rag.graph.node_detail(node_id) if state.graph_rag is not None else None
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"{node_id} is not in the knowledge graph")
+        return detail
+
+    @app.get("/knowledge-base/{technique_id}/graph", response_model=schemas.TechniqueGraph, tags=["Research"],
+             dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+    def knowledge_technique_graph(technique_id: str, state: AppState = Depends(get_state)):
+        """The ATT&CK neighbourhood of one technique, found the same way GraphRAG finds it for an incident
+        (personalized PageRank from the technique), plus the CTI-HAL reports that describe it."""
+        tid = parent_of(technique_id.upper())
+        rag = state.graph_rag
+        if rag is None or tid not in rag.graph.nodes or rag.graph.nodes[tid].get("type") != "Technique":
+            raise HTTPException(status_code=404, detail=f"{technique_id} is not in the knowledge graph")
+        cached = state.graph_cache.get(tid)
+        if cached is None:
+            info = rag.graph.nodes[tid]
+            trace = rag.retrieve(tid, None, f"{info['name']} ({tid})", top_k=3).trace.get("graph")
+            if not trace:
+                raise HTTPException(status_code=404, detail=f"{technique_id} is not in the knowledge graph")
+            reports = rag.graph.reports_about(tid)
+            for rid, _ in reports[:4]:
+                node = rag.graph.nodes[rid]
+                trace["nodes"].append({"id": rid, "type": "Report", "name": node.get("name") or rid, "role": "report",
+                                       "score": 0.0, "evidence_ids": [], "url": node.get("url"),
+                                       "origin": node.get("origin") if node.get("uploaded") else "cti-hal",
+                                       "added_at": node.get("added_at")})
+                trace["edges"].append({"source": rid, "target": tid, "relation": "DESCRIBES"})
+            cached = state.graph_cache[tid] = {"technique_id": tid, "graph": trace, "reports": len(reports)}
+        return cached
 
     @app.get("/knowledge-base/{technique_id}", response_model=schemas.KnowledgeTechnique, tags=["Research"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})

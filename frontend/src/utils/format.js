@@ -37,7 +37,14 @@ export function shortSpan(first, last) {
 }
 
 export const num = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));
-export const prob = (p) => (p == null ? '—' : Number(p).toFixed(2));
+/** Model scores at two decimals; never show 1.00 or 0.00, since the model is never certain. */
+export const prob = (p) => {
+  if (p == null) return '—';
+  const x = Number(p);
+  if (x >= 0.995) return '>0.99';
+  if (x < 0.005) return '<0.01';
+  return x.toFixed(2);
+};
 export const pct = (x, digits = 1) => (x == null ? '—' : `${(x * 100).toFixed(digits)}%`);
 
 export function bytes(b) {
