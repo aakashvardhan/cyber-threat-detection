@@ -247,35 +247,35 @@ CTI evidence was found for only 29% of incidents because CTI coverage is uneven 
 
 ## 8. Threat console
 
-The console replays recorded Zeek traffic window by window, runs the live detector, groups flagged edges into incidents, and explains each one. Training, knowledge preparation, and evaluation all happen offline. The app loads their outputs at start-up.
+The console simulates a live network feed with the held-out Zeek test traffic: batches (one 5-minute window each) arrive one after another, stamped with the current time, and the feed starts over when the data runs out. It runs the live detector on every batch, groups flagged edges into incidents, and explains each one. Training, knowledge preparation, and evaluation all happen offline. The app loads their outputs at start-up.
 
 **Who uses it**
 
-- **SOC analyst:** watches traffic, triages incidents, reads explanations, and responds (confirm, dismiss, investigate, contain, close).
-- **Researcher:** compares the five models on an incident and reviews evaluation results.
+- **SOC analyst:** watches the live feed, gets alerts (sound and pop-up) for incidents above their own alert threshold, triages incidents, reads explanations and their sources, and responds (confirm, dismiss, contain, close). Pages: Overview, Incidents, Reports, My account.
+- **Admin:** checks the system (System status), chooses the detection model and compares all six (Models), curates the knowledge base, and manages accounts (Users).
 - **Operator:** sets data and model paths, the API key, the LLM provider, and IP redaction.
 
 **What it does**
 
-- Live detection with GraphSAGE or HGT, switchable at runtime. Play, pause, step, or jump through the replay at 1 to 4 windows per second.
-- An incident queue with filters, a status workflow, notes, applied mitigations, and CSV export.
-- An incident page in three tabs: Attack and explanation (the window graph, the cited explanation and evidence, the knowledge graph, the edges), Model analysis (GNNExplainer, technique candidates, behaviour check, and how the other models judged it) and Response, which opens once the analyst confirms the attack. The response workflow is enforced by the API: mitigations (recommended or the analyst's own) and a note before Contained, a conclusion to close, a reason to dismiss. Closing writes a final report with charts, offered as a PDF download. Follow-up questions go to a chat drawer beside the page.
-- Accounts: a login page, a Users page for admins (add, reset with a temporary password, disable; analyst or admin role), and a My account page where everyone changes their password. Only salted scrypt hashes are stored.
-- A Models page (choose the live model, compare all six on the full test split, set the alert level) and a Knowledge base page listing every ATT&CK technique with its evidence, the graph's source map and the RAG evaluation.
+- Live detection with GraphSAGE or HGT (an admin switches it). Start, pause, x1 to x8 batches per second, and Next attack (skips quiet traffic to the next attack in the stream, for a demo).
+- An incident queue with an AI summary per incident (what happened and why it was flagged), filters, a status workflow (dismissed incidents are listed as Benign), who handled each one, and CSV export.
+- An incident page in three tabs: Attack and explanation (the window graph, a one-paragraph explanation written from the top-k retrieved chunks, shown with their source and similarity score, the knowledge graph, the edges), Model analysis (GNNExplainer and technique candidates) and Response, which opens once the analyst confirms the attack. The response workflow is enforced by the API: mitigations (recommended or the analyst's own) and a note before Contained, a conclusion to close, a reason to dismiss. Closing writes a final report with charts, offered as a PDF download. Follow-up questions go to a chat drawer beside the page.
+- Accounts: a login page, a Users page for admins (add, reset with a temporary password, disable; analyst or admin role), and a My account page where everyone changes their password and analysts set their own alert threshold. Only salted scrypt hashes are stored; the API refuses admin actions to analysts (403).
+- Admin pages: System status (each service and whether it works), Models (choose the detection model, compare all six on the full test split) and Knowledge base (every ATT&CK technique with its evidence, the graph's source map, uploaded reports and CISA sync, and the RAG evaluation).
 
 **How it's built**
 
 - React 19 and Vite frontend.
 - FastAPI backend. It reads `test_edges.parquet`, the model checkpoints, the knowledge files, `chroma_db/`, `model_outputs.jsonl` (154,086 per-edge predictions), and `metrics.json`.
 - Groq provides the LLM.
-- Incidents and cached explanations live in memory.
+- Incident state, explanations, reports and accounts are kept in DynamoDB (in memory for a local demo); the ATT&CK graph in Neo4j and the text index in Chroma.
 - The API contract is in `docs/api/openapi.yaml`. It covers `POST /detect`, `GET /incidents`, `GET /incidents/{id}`, `GET /incidents/{id}/graph`, `GET /incidents/{id}/model-explanation`, `PATCH /incidents/{id}`, `GET /models`, `POST /models/active`, `GET /metrics`, and `GET /knowledge-base`.
 
 **Security:** every request needs a shared API key in `X-API-Key`. IPs can be redacted before anything goes to the LLM. Without an LLM, the app still works in evidence-only mode.
 
-**Testing:** 15 Playwright end-to-end tests cover the analyst and researcher use cases, plus error handling for a backend that's down or a wrong API key. All pass.
+**Testing:** backend unit and API tests (pytest, including security tests for login, roles, lockout and key exposure), API contract tests against `docs/api/openapi.yaml`, and Playwright end-to-end tests of the analyst and admin use cases and of error handling. `backend/scripts/eval_top_k.py` chooses how many chunks an explanation cites (k = 1, 3, 5, 10).
 
-**Status:** everything above is implemented except the Laya results in the model comparison (pending) and the AWS deployment (planned: Amplify, API Gateway, EC2 with Docker, Chroma on EBS, S3, DynamoDB, CloudWatch).
+**Status:** everything above is implemented and deployed on AWS: one EC2 instance running the containers (frontend, backend, Neo4j, Chroma) with the managed DynamoDB.
 
 ## 9. Limitations
 

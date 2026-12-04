@@ -1,15 +1,30 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ReplayStrip } from '../components/ReplayBar.jsx';
-import { ErrorNote, SeverityChip, StatusDot } from '../components/badges.jsx';
+import { ErrorNote, SeverityChip } from '../components/badges.jsx';
 import Modal from '../components/Modal.jsx';
 import { WarnTriangle } from '../components/icons.jsx';
 import { api } from '../api/client.js';
 import { useReplay } from '../state/ReplayContext.jsx';
-import { hhmm, num, plural, prob, service, shortSpan } from '../utils/format.js';
-import { byPriority, hasSeverity, isUrgent, STATUSES, STATUS_LABEL, techniqueOf } from '../utils/incidents.js';
+import { hms, num, plural, prob, service, shortSpan } from '../utils/format.js';
+import { byPriority, hasSeverity, isUrgent, STATUS_LABEL, TABS, techniqueOf } from '../utils/incidents.js';
 
 const PAGE_SIZE = 25;
+// confirming moves an incident to Investigating; an older "confirmed" one is listed there too
+const tabOf = (i) => (i.status === 'confirmed' ? 'investigating' : i.status);
+
+/** What happened and why it was flagged. Every incident has a description from the moment it appears; the AI
+    summary written from the top-k retrieved sources replaces it when ready. Also who handled it, if done. */
+function Summary({ r }) {
+  const done = r.handled_by && (r.status === 'closed' || r.status === 'dismissed');
+  return (
+    <span className="cell-stack inc-summary">
+      <span className="small">{r.summary || '—'}</span>
+      {r.summary_status === 'generating' && <span className="small muted"><span className="pulse" /> Writing the AI summary…</span>}
+      {done && <span className="small muted">{r.status === 'closed' ? 'Closed' : 'Dismissed'} by {r.handled_by} · {hms(r.handled_at)}</span>}
+    </span>
+  );
+}
 const EMPTY_FILTERS = { severity: 'all', technique: 'all', tactic: 'all', minProb: 0.5, lowOnly: false };
 
 export default function Incidents() {
@@ -32,8 +47,8 @@ export default function Incidents() {
   const rated = hasSeverity(incidents);
 
   const counts = useMemo(() => {
-    const c = Object.fromEntries(STATUSES.map((s) => [s, 0]));
-    for (const i of shown) c[i.status] += 1;
+    const c = Object.fromEntries(TABS.map((s) => [s, 0]));
+    for (const i of shown) c[tabOf(i)] += 1;
     return c;
   }, [shown]);
 
@@ -43,7 +58,7 @@ export default function Incidents() {
   }), [shown]);
 
   const rows = useMemo(() => shown
-    .filter((i) => i.status === tab)
+    .filter((i) => tabOf(i) === tab)
     .filter((i) => filters.severity === 'all' || (i.severity || 'none') === filters.severity)
     .filter((i) => filters.technique === 'all' || techniqueOf(i) === filters.technique)
     .filter((i) => filters.tactic === 'all' || i.tactic === filters.tactic)
@@ -81,7 +96,7 @@ export default function Incidents() {
   }
 
   function exportCsv() {
-    const head = ['incident_id', 'severity', 'max_attack_probability', 'technique_id', 'technique_name', 'tactic', 'source_ip', 'target_count', 'edge_count', 'first_seen', 'last_seen', 'status', 'low_confidence'];
+    const head = ['incident_id', 'severity', 'max_attack_probability', 'technique_id', 'technique_name', 'tactic', 'source_ip', 'target_count', 'edge_count', 'first_seen', 'last_seen', 'status', 'summary', 'handled_by', 'handled_at', 'low_confidence'];
     const lines = [head.join(',')].concat(rows.map((r) => head.map((k) => JSON.stringify(k === 'technique_id' ? techniqueOf(r) : r[k] ?? '')).join(',')));
     const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
     const a = document.createElement('a');
@@ -122,7 +137,7 @@ export default function Incidents() {
         )}
 
         <div role="tablist" aria-label="Status" className="tabs">
-          {STATUSES.map((s) => (
+          {TABS.map((s) => (
             <button key={s} role="tab" aria-selected={tab === s} className="tab" onClick={() => setTab(s)}>
               {STATUS_LABEL[s]}<span className="count">{num(counts[s])}</span>
             </button>
@@ -178,8 +193,8 @@ export default function Incidents() {
             <span className="small muted" style={{ marginLeft: 'auto' }}>Sorted by {rated ? 'severity, then ' : ''}attack probability</span>
           </div>
           <div className="table-scroll">
-            <div style={{ minWidth: 1080 }}>
-              <div className="inc-cols thead"><span /><span>Severity</span><span>Incident</span><span>Technique</span><span>Source</span><span>Targets</span><span>Edges</span><span>Active (UTC)</span><span>Status</span></div>
+            <div style={{ minWidth: 1240 }}>
+              <div className="inc-cols thead"><span /><span>Severity</span><span>Incident</span><span>Technique</span><span>Source</span><span>Targets</span><span>Edges</span><span>Active (UTC)</span><span>Description</span></div>
               {pageRows.length === 0 && <p className="empty">No incidents match. {tab === 'new' ? 'Try clearing the filters.' : ''}</p>}
               {pageRows.map((r) => {
                 const isOpenRow = open === r.incident_id;
@@ -207,14 +222,14 @@ export default function Incidents() {
                       <span>{plural(r.target_count, 'host')}</span>
                       <span>{num(r.edge_count)}</span>
                       <span className="mono small muted">{shortSpan(r.first_seen, r.last_seen)}</span>
-                      <StatusDot status={r.status} />
+                      <Summary r={r} />
                     </div>
                     {isOpenRow && (
                       <div className="preview">
                         <span className="small muted">Latest edges in this incident</span>
                         {r.edges_preview.map((e) => (
                           <div key={e.event_id} className="mono preview-row">
-                            <span className="muted">{hhmm(e.window_start)}</span><span>{e.destination_ip}</span><span className="muted">{service(e)}</span><span>p {prob(e.attack_probability)}</span>
+                            <span className="muted">{hms(e.seen_at || e.window_start)}</span><span>{e.destination_ip}</span><span className="muted">{service(e)}</span><span>p {prob(e.attack_probability)}</span>
                           </div>
                         ))}
                         <Link to={`/incidents/${r.incident_id}`} style={{ fontSize: 13 }}>Open {r.incident_id}</Link>

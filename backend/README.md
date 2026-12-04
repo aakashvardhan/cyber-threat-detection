@@ -25,7 +25,8 @@ Python 3.10 or newer.
 | Endpoint | What it does |
 |---|---|
 | `POST /detect` | Runs the primary model on one 5-minute test window and groups attack edges into incidents (same source IP and top technique within 30 minutes). Idempotent per window; `reset` is atomic. |
-| `GET/PUT /live`, `POST /live/next-attack` | The live feed: the backend calls `/detect` by itself at a multiple of real time (1x, 60x, 300x, 1200x); "next attack" skips to just before the next labelled attack episode of a kind |
+| `GET/PUT /live`, `POST /live/next-attack` | The live feed, simulated from the test traffic: the backend calls `/detect` by itself at 1, 2, 4 or 8 batches per second, stamps each batch with its arrival time and starts over at the end; "next attack" skips to just before the next labelled attack episode of a kind |
+| `GET /system` | System status for admins: each part of the system and whether it works |
 | `GET/POST /knowledge-base/documents`, `DELETE .../{doc_id}`, `POST /knowledge-base/sync` | Threat reports added while running (upload, paste or CISA auto sync): chunked, linked to techniques, embedded and added to the knowledge graph |
 | `GET /incidents` | Replay position, per-window stats and all incident summaries |
 | `GET /incidents/{id}` | Full incident. Retrieval runs on the first call; the LLM explanation runs in the background (`status: generating`, poll until `ready`). Cached, with `stale` set when the incident grows; `?refresh_explanation=true` regenerates. |

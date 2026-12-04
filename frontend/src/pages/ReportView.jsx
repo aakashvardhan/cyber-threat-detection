@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api/client.js';
-import { AttackFlow, DailyLine, Donut, Gauge, HBars, KgContext, ModelDots, PAPER, StatusTimeline, WindowBars } from '../components/ReportCharts.jsx';
-import { fullName } from '../models/catalog.jsx';
+import { AttackFlow, DailyLine, Donut, Gauge, HBars, KgContext, PAPER, StatusTimeline, WindowBars } from '../components/ReportCharts.jsx';
 import { evidenceLabel } from '../utils/evidence.js';
 import { dateTime, num, prob } from '../utils/format.js';
 import { STATUS_LABEL } from '../utils/incidents.js';
@@ -52,15 +51,13 @@ function Block({ n, title, children, note, wide }) {
 function IncidentSection({ s, index, total, r }) {
   const ex = s.explanation || {};
   const me = s.model_explanation || {};
+  // the top-k chunks the explanation is written from (older reports: everything but knowledge-graph facts)
   const evidence = (s.evidence || []).filter((e) => e.source !== 'graph');
   const timeline = s.timeline || [];
   const at = (st) => timeline.find((t) => t.status === st)?.at;
   const confirmAt = at('investigating') || at('confirmed');
   const contain = minutesBetween(confirmAt, at('contained'));
   const close = minutesBetween(confirmAt, at('closed'));
-  const models = (s.models || []).filter((m) => m.model !== 'GraphRAG retrieval only');
-  const agree = models.filter((m) => m.label === 'attack').length;
-  const sameTech = models.filter((m) => m.technique_id === s.technique_id).length;
   const w = s.window || {};
   const applied = (s.mitigations || []).filter((m) => m.applied);
   const notApplied = (s.mitigations || []).filter((m) => !m.applied);
@@ -76,7 +73,7 @@ function IncidentSection({ s, index, total, r }) {
       <div className="rp-kpis">
         <Kpi label="Attack probability"><Gauge value={s.max_attack_probability} label="Attack probability" /></Kpi>
         <Kpi label="Hosts reached" sub={`${num(s.edge_count)} edges${w.top_ports?.length ? ` · ports ${w.top_ports.join(', ')}` : ''}`}><b>{num(s.target_count)}</b></Kpi>
-        <Kpi label="Models saying attack" sub={`${sameTech} name ${s.technique_id}`}><b>{models.length ? `${agree} / ${models.length}` : '—'}</b></Kpi>
+        <Kpi label="Sources cited" sub="top retrieved chunks"><b>{num(evidence.length)}</b></Kpi>
         <Kpi label={contain != null ? 'Confirm → contain' : 'Status'} sub={close != null ? `closed after ${close} min` : r.kind === 'draft' ? 'draft report' : null}>
           <b>{contain != null ? `${contain} min` : STATUS_LABEL[s.status] || s.status}</b>
         </Kpi>
@@ -84,11 +81,11 @@ function IncidentSection({ s, index, total, r }) {
 
       <div className="rp-grid">
         <Block n={1} title="Attack graph" wide
-          note={w.targets != null ? `In the window starting ${dateTime(w.window_start)}, ${s.source_ip} made ${num(w.attempts)} connection attempts to ${num(w.targets)} hosts; the model flagged ${num(w.flagged_links)} of the ${num(w.links)} links around it. Line width is the number of connections; red lines were flagged.` : null}>
+          note={w.targets != null ? `In the batch that arrived ${dateTime(w.seen_at || w.window_start)}, ${s.source_ip} made ${num(w.attempts)} connection attempts to ${num(w.targets)} hosts; the model flagged ${num(w.flagged_links)} of the ${num(w.links)} links around it. Line width is the number of connections; red lines were flagged.` : null}>
           {w.ports?.length ? <AttackFlow source={s.source_ip} ports={w.ports} targets={w.targets} />
             : <p className="rp-note">The per-port breakdown is in reports written by console v0.10 and later.</p>}
         </Block>
-        <Block n={2} title="When it happened" note={`Flagged edges per 5-minute window, ${dateTime(s.first_seen)} to ${dateTime(s.last_seen)} (traffic time). Red: attack probability ≥ 0.80.`}>
+        <Block n={2} title="When it happened" note={`Flagged edges per batch (5 minutes of traffic each), ${dateTime(s.first_seen)} to ${dateTime(s.last_seen)}. Red: attack probability ≥ 0.80.`}>
           <WindowBars rows={s.traffic} />
         </Block>
         <Block n={3} title="Response timeline" note="Analyst time, not traffic time.">
@@ -106,11 +103,14 @@ function IncidentSection({ s, index, total, r }) {
             </>
           )}
           {ex.status === 'ready' && (
-            <ol className="rp-sentences">{(ex.sentences || []).map((x, i) => <li key={i}>{x.text} {x.citations?.length > 0 && <span className="rp-cite">[{x.citations.join('][')}]</span>}</li>)}</ol>
+            <p className="rp-paragraph">{(ex.sentences || []).map((x, i) => <span key={i}>{x.text}{x.citations?.length > 0 && <span className="rp-cite"> [{x.citations.map((c) => c.replace(/^E/, '')).join('][')}]</span>}{' '}</span>)}</p>
           )}
         </Block>
-        <Block n={5} title="What the models said" note={`Blue: names ${s.technique_id}, as the live model does. Amber: names another technique.`}>
-          <ModelDots models={models} technique={s.technique_id} nameOf={fullName} />
+        <Block n={5} title="Sources the explanation cites" note="The top retrieved chunks, in retrieval order; bar length is their similarity to the incident.">
+          {evidence.length ? (
+            <HBars rows={evidence.map((e, i) => ({ label: `[${i + 1}] ${e.source_label || evidenceLabel(e, SOURCE_LABEL)} · ${e.title}`.slice(0, 60), value: e.similarity ?? 0 }))}
+              color={PAPER.blue} max={1} format={(v) => Number(v).toFixed(2)} />
+          ) : <p className="rp-note">No sources were retrieved.</p>}
         </Block>
         <Block n={6} title="Mitigations">
           {applied.length + (s.custom_mitigations?.length || 0) === 0 && <p className="rp-note">None applied.</p>}
@@ -131,7 +131,7 @@ function IncidentSection({ s, index, total, r }) {
         <h3>Appendix</h3>
         <h4>A. Evidence cited</h4>
         <ol className="rp-evidence">
-          {evidence.map((e) => <li key={e.evidence_id}><strong>[{e.evidence_id}] {evidenceLabel(e, SOURCE_LABEL)}: {e.title}</strong>{e.url ? ` · ${e.url}` : ''}<br /><span>{e.text}</span></li>)}
+          {evidence.map((e, i) => <li key={e.evidence_id}><strong>[{i + 1}] {e.source_label || evidenceLabel(e, SOURCE_LABEL)}: {e.title}</strong>{e.similarity != null ? ` · similarity ${Number(e.similarity).toFixed(2)}` : ''}{e.url ? ` · ${e.url}` : ''}<br /><span>{e.text}</span></li>)}
         </ol>
         <h4>B. Analyst activity</h4>
         {s.activity?.length ? (
@@ -146,7 +146,7 @@ function IncidentSection({ s, index, total, r }) {
           <>
             <h4>{s.chat?.length ? 'D' : 'C'}. Edges{s.edges.length < s.edge_count ? ` (first ${s.edges.length} of ${s.edge_count})` : ''}</h4>
             <table className="rp-table"><thead><tr><th>Window (UTC)</th><th>Target</th><th>p</th></tr></thead>
-              <tbody>{s.edges.map((e) => <tr key={e.event_id}><td>{dateTime(e.window_start)}</td><td className="mono">{e.destination_ip}</td><td className="mono">{prob(e.attack_probability)}</td></tr>)}</tbody></table>
+              <tbody>{s.edges.map((e) => <tr key={e.event_id}><td>{dateTime(e.seen_at || e.window_start)}</td><td className="mono">{e.destination_ip}</td><td className="mono">{prob(e.attack_probability)}</td></tr>)}</tbody></table>
           </>
         )}
       </div>
@@ -222,8 +222,8 @@ export function ReportDocument({ report: r, docRef }) {
         </p>
         <h1>{headline}</h1>
         <p className="rp-sub">
-          {r.type === 'incident' && s ? <>{s.tactic} · from <span className="mono">{s.source_ip}</span> · {dateTime(s.first_seen)} · detected by {fullName(r.model)}</>
-            : <>{r.title} · live model {fullName(r.model)} · high-confidence at {Number(r.high_confidence).toFixed(2)}</>}
+          {r.type === 'incident' && s ? <>{s.tactic} · from <span className="mono">{s.source_ip}</span> · {dateTime(s.first_seen)}</>
+            : <>{r.title} · high-confidence at {Number(r.high_confidence).toFixed(2)}</>}
         </p>
       </header>
       {r.type === 'incident'

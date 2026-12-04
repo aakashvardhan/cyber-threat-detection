@@ -1,13 +1,15 @@
-"""Live feed: the backend replays the held-out test traffic by itself, one 5-minute window after another.
+"""Live feed: the backend plays the held-out test traffic as a live stream, one batch after another.
 
-Before this, the browser drove the replay (one POST /detect per tick), so nothing happened while no console was open
-and two consoles could fight over the replay. Now a background thread calls the replay controller at a chosen speed
-(a multiple of real time: 1x = one window every 5 minutes, 300x = one window per second), and every console only
-watches. The traffic is real (the UWF-ZeekData24 test split, never seen in training); only the clock is simulated.
+We have no real network to watch, so the console simulates one with the UWF-ZeekData24 test split (never seen in
+training). A background thread sends the next batch (one 5-minute window of that traffic) to the live model at a
+chosen speed: x1 = one batch per second, x2, x4 (the default) or x8. Every batch is stamped with the time it arrives
+(app.incidents), so the console shows current times; when the data runs out the feed starts over from the first
+batch. The console starts the feed when an analyst signs in (LIVE_AUTOSTART=true: with the backend); every console
+only watches it.
 
-"Play next attack" helps a demo: it skips ahead to just before the next labelled attack episode of a kind
-(scanning, brute force, ...) and keeps playing from there, at 60x if the feed was faster. The labels only choose where to
-play; the live model still has to detect the attack on its own.
+"Next attack" helps a demo: it skips ahead to just before the next labelled attack episode of a kind (scanning,
+brute force, ...) and keeps playing from there. The labels only choose where to play; the live model still has to
+detect the attack on its own.
 """
 from __future__ import annotations
 
@@ -25,10 +27,10 @@ from app.timeutil import iso
 
 log = logging.getLogger(__name__)
 
-WINDOW_SECONDS = 300            # one replay window = 5 minutes of traffic
-SPEEDS = (1, 60, 300, 1200)     # multiples of real time offered in the console
-LEAD_WINDOWS = 3                # "next attack" starts this many windows before the attack (15 minutes of lead-in)
-WATCH_SPEED = 60                # "next attack" slows a faster feed to this, so the episode can be followed
+WINDOW_SECONDS = 300            # one batch = one 5-minute window of the test traffic
+SPEEDS = (1, 2, 4, 8)           # batches per second offered in the console (x1 ... x8)
+DEFAULT_SPEED = 4
+LEAD_WINDOWS = 3                # "next attack" starts this many batches before the attack
 ANY = "any"
 
 
@@ -69,10 +71,15 @@ def attack_episodes(data: ReplayData) -> dict[str, list[int]]:
 
 
 class LiveFeed:
-    def __init__(self, data: ReplayData, controller_of: Callable[[], ReplayController], speed: int = 300):
+    def __init__(self, data: ReplayData, controller_of: Callable[[], ReplayController], speed: int = DEFAULT_SPEED,
+                 loop: bool = True):
         self.data = data
         self._controller_of = controller_of          # the live model can be switched, which replaces the controller
-        self.speed = speed if speed in SPEEDS else 300
+        self.speed = speed if speed in SPEEDS else DEFAULT_SPEED
+        self.loop = loop                             # start over from the first batch when the data runs out
+        self.on_batch: Callable[[dict], None] | None = None   # e.g. queue summaries for the new incidents
+        self.idle_pause_s = 0.0                      # > 0: pause when no analyst console has looked for this long
+        self.watched_at = time.monotonic()
         self.running = False
         self.finished = False
         self.error: str | None = None
@@ -85,7 +92,7 @@ class LiveFeed:
     # ----- controls -----
     @property
     def interval_s(self) -> float:
-        return WINDOW_SECONDS / self.speed
+        return 1.0 / self.speed
 
     def update(self, running: bool | None = None, speed: int | None = None) -> dict:
         with self._lock:
@@ -95,13 +102,17 @@ class LiveFeed:
                 self.speed = speed
             if running is True:
                 self.error = None
-                self.finished = self._at_end()
+                self.finished = self._at_end() and not self.loop
                 self.running = not self.finished
                 self._ensure_thread()
             elif running is False:
                 self.running = False
         self._wake.set()
         return self.status()
+
+    def watched(self) -> None:
+        """An analyst console asked for data (GET /incidents or /live): someone is watching the feed."""
+        self.watched_at = time.monotonic()
 
     def pause(self) -> None:
         self.update(running=False)
@@ -120,9 +131,11 @@ class LiveFeed:
 
     def status(self) -> dict:
         position = self._position()
+        state = self._controller_of().state
         return {
             "running": self.running, "finished": self.finished, "speed": self.speed, "speeds": list(SPEEDS),
             "interval_s": round(self.interval_s, 3), "error": self.error,
+            "batches": state.batch_count, "cycle": state.cycle,
             "scenarios": [{"kind": kind, "remaining": sum(1 for p in starts if p > position)}
                           for kind, starts in sorted(self.episodes.items(), key=lambda kv: (kv[0] != ANY, -len(kv[1]), kv[0]))],
         }
@@ -136,14 +149,16 @@ class LiveFeed:
             position = self._position()
             upcoming = [p for p in starts if p > position]
             if not upcoming:
-                raise LookupError(f"No {kind!r} attack after the current window; reset to play from the start")
+                if not self.loop:
+                    raise LookupError(f"No {kind!r} attack after the current window; reset to play from the start")
+                self._controller_of().new_cycle()     # none left in this pass: start the next pass of the data
+                position = -1
+                upcoming = list(starts)
             attack = upcoming[0]
             start = max(position + 1, attack - LEAD_WINDOWS)
             if start > position + 1:            # skip the quiet stretch; the windows in between are not processed
                 self._controller_of().detect(window_start=self.data.windows[start])
             slowed = None
-            if self.speed > WATCH_SPEED:
-                self.speed = slowed = WATCH_SPEED
             self.error = None
             self.finished = False
             self.running = True
@@ -161,6 +176,14 @@ class LiveFeed:
     def _at_end(self) -> bool:
         return len(self.data) == 0 or self._position() >= len(self.data) - 1
 
+    def _start_over(self) -> bool:
+        """At the end of the data: start the next pass (True), or stop when looping is off (False)."""
+        if not self.loop or not len(self.data):
+            return False
+        self._controller_of().new_cycle()
+        log.info("Live feed reached the end of the data; starting over")
+        return True
+
     def _ensure_thread(self) -> None:
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._run, name="live-feed", daemon=True)
@@ -172,10 +195,22 @@ class LiveFeed:
                 self._wake.wait(1.0)
                 self._wake.clear()
                 continue
+            if self.idle_pause_s and time.monotonic() - self.watched_at > self.idle_pause_s:
+                log.info("Live feed paused: no analyst console for %.0f s", self.idle_pause_s)
+                with self._lock:
+                    self.running = False         # the next analyst who signs in starts it again
+                continue
             started = time.monotonic()
             try:
-                self._controller_of().detect()
+                result = self._controller_of().detect()
+                if self.on_batch is not None and not result.get("already_processed"):
+                    try:
+                        self.on_batch(result)
+                    except Exception:  # noqa: BLE001 - a failed hook must not stop the feed
+                        log.exception("Live feed batch hook failed")
             except ReplayError as exc:
+                if exc.status_code == 409 and self._start_over():
+                    continue
                 with self._lock:
                     self.running = False
                     if exc.status_code == 409:

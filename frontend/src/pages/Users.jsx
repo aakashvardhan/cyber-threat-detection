@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client.js';
 import Modal from '../components/Modal.jsx';
+import AlertLevel from '../components/AlertLevel.jsx';
 import { ReplayStrip } from '../components/ReplayBar.jsx';
 import { useAuth } from '../state/AuthContext.jsx';
 import PasswordForm from '../components/PasswordForm.jsx';
@@ -145,11 +146,12 @@ export default function Users() {
         <header className="page-head">
           <div>
             <h1>{admin ? 'Users' : 'My account'}</h1>
-            <p>{admin ? 'Your account, and who can sign in to the console.' : 'Your account.'} Passwords are stored only as salted hashes; nobody, admins included, can see them.</p>
+            <p>{admin ? 'Your account, and who can sign in to the console.' : 'Your password and your alert threshold.'} Passwords are stored only as salted hashes; nobody, admins included, can see them.</p>
           </div>
           {admin && <button className="btn btn-primary" onClick={() => setAdding(true)}>Add user</button>}
         </header>
         {!admin && <MyAccount me={me} role={role} />}
+        {!admin && <AlertLevel />}
         {error && <section className="panel empty" role="alert">{error}</section>}
         {admin && users && (
           <section className="panel" aria-label="Accounts">

@@ -1,10 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { dateTime } from '../utils/format.js';
 
-// Small pieces of motion for the live view: a clock that keeps ticking between windows, a flash when a
+// Small pieces of motion for the live view: a clock that ticks every second, a flash when a
 // high-confidence attack arrives, and a bump when a number changes. All respect prefers-reduced-motion in CSS.
-
-const WINDOW_MS = 5 * 60 * 1000;
 
 /** True for `ms` after `key` changes (not on the first render). */
 export function useFlash(key, ms = 1300) {
@@ -30,21 +28,17 @@ export function Bump({ value, children, className = '', style }) {
   return <span key={n} className={`${className}${n ? ' bump' : ''}`} style={style}>{children}</span>;
 }
 
-/** Traffic time, moving at the replay speed between windows (to the second) and snapping to each new window. */
-export function LiveClock({ tick, playing, speed }) {
+/** The current time (UTC), ticking every second: the live feed stamps every batch with its arrival time. */
+export function LiveClock() {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!playing) return undefined;
-    const t = setInterval(() => setNow(Date.now()), 200);
+    const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [playing]);
-  if (!tick?.window_start) return null;
-  const base = Date.parse(tick.window_start);
-  const ahead = playing ? Math.min(WINDOW_MS - 1000, Math.max(0, (now - tick.at) * (speed || 1))) : 0;
-  const t = new Date(base + ahead).toISOString();
+  }, []);
+  const t = new Date(now).toISOString();
   return (
     <span className="live-clock">
-      {dateTime(t).replace(/ UTC$/, '')}<span className="live-sec">:{t.slice(17, 19)}</span> UTC
+      {dateTime(t).replace(/:\d\d UTC$/, '')}<span className="live-sec">:{t.slice(17, 19)}</span> UTC
     </span>
   );
 }

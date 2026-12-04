@@ -3,8 +3,10 @@
 export const STATUSES = ['new', 'confirmed', 'investigating', 'contained', 'closed', 'dismissed'];
 export const STATUS_LABEL = {
   new: 'New', confirmed: 'Confirmed', investigating: 'Investigating',
-  contained: 'Contained', closed: 'Closed', dismissed: 'Dismissed',
+  contained: 'Contained', closed: 'Closed', dismissed: 'Benign (dismissed)',
 };
+/** The Incidents page tabs. Confirming moves an incident straight to Investigating, so there is no Confirmed tab. */
+export const TABS = ['new', 'investigating', 'contained', 'closed', 'dismissed'];
 export const STATUS_COLOR = {
   new: 'var(--accent)', confirmed: 'var(--sev-high)', investigating: 'var(--sev-medium)',
   contained: 'var(--ok)', closed: 'var(--ok)', dismissed: 'var(--muted)',
@@ -23,8 +25,8 @@ export const REOPEN_TO = { closed: 'investigating', dismissed: 'new' };
 const SEV_RANK = { high: 3, medium: 2, low: 1 };
 
 /** Probability at or above which an unrated incident counts as urgent (high-confidence).
-    Used only when the primary model gives no severity (API: severity is null). The analyst sets it on the
-    Settings page; GET /incidents returns the current value (high_confidence) and the replay state applies it. */
+    Used only when the primary model gives no severity (API: severity is null). Each analyst sets their own on
+    My account; GET /incidents returns it (high_confidence) and the live state applies it. */
 export const DEFAULT_URGENT_PROBABILITY = 0.8;
 let urgentLevel = DEFAULT_URGENT_PROBABILITY;
 export const urgentProbability = () => urgentLevel;

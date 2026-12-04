@@ -28,15 +28,21 @@ is never in the browser bundle (see DEPLOYMENT.md).
 
 ## What is built
 
-| Page | Route | Status |
-|---|---|---|
-| Overview | `/` | Built. Live feed run by the backend (speed in multiples of real time, Play next attack), rolling timeline with review mode, key numbers, needs review, traffic, techniques; new-incident notifications on every page |
-| Incidents | `/incidents` | Built. Update banner, status tabs, filters, bulk confirm/dismiss, CSV export |
-| Incident detail | `/incidents/:id` | Built. Attack and explanation, Model analysis and Response tabs; guided workflow (confirm, mitigations, note, contain, close with a final report), dismiss reasons, chat drawer |
-| Models | `/models` | Built. Live model cards (switch with confirmation), full-split comparison of all six models, alert level. `/evaluation` and `/settings` redirect here |
-| Knowledge base | `/knowledge-base` | Built. ATT&CK, CTI-HAL and CVE sources, how the knowledge graph is built, a Graph tab per technique, adding threat reports (upload or paste) and CISA auto sync |
-| Reports | `/reports`, `/reports/:id` | Built. Incident and summary reports (select all), saved as snapshots, printable to PDF |
-| Login | shown before the app | On by default (backend `CONSOLE_USERS`); off only with `LOGIN=off` |
+| Page | Route | Who | Status |
+|---|---|---|---|
+| Overview | `/` | Analyst | Built. Live feed simulated from the test traffic (batches stamped with the current time; Start/Pause, x1-x8, Next attack, alert sound on/off), scrolling batch strip, key numbers, needs review, traffic per batch, techniques |
+| Incidents | `/incidents` | Analyst | Built. AI summary per incident, update banner, status tabs (Benign (dismissed) for false positives), filters, bulk confirm/dismiss, who handled it, CSV export |
+| Incident detail | `/incidents/:id` | Analyst | Built. Attack and explanation (one paragraph written from the top-k chunks, shown with source and similarity), Model analysis (GNNExplainer, technique candidates) and Response tabs; guided workflow, dismiss reasons, chat drawer |
+| Reports | `/reports`, `/reports/:id` | Analyst | Built. Draft, final and summary reports drawn as charts, PDF download |
+| My account | `/users` | Everyone | Built. Change password; analysts set their own alert threshold |
+| System status | `/system` | Admin | Built. Each part of the system and whether it works (admins get no live strip, pop-ups or alert sound) |
+| Models | `/models` | Admin | Built. Model cards (switch with confirmation), full-split comparison of all six models. `/evaluation` redirects here |
+| Knowledge base | `/knowledge-base` | Admin | Built. ATT&CK, CTI-HAL and CVE sources, how the knowledge graph is built, a Graph tab per technique, adding threat reports (upload or paste) and CISA auto sync |
+| Users | `/users` | Admin | Built. Add, edit, reset and delete accounts |
+| Login | shown before the app | | On by default (backend `CONSOLE_USERS`); off only with `LOGIN=off` (then every page is shown) |
+
+New incidents at or above the analyst's alert threshold pop up in the corner on every analyst page and play a short
+sound (Web Audio, no file; it can be turned off and the choice is remembered).
 
 ## End-to-end tests
 

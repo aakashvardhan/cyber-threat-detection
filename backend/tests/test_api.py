@@ -85,10 +85,13 @@ def test_grouping_joins_within_30_minutes_and_splits_after(client):
         client.post("/detect", json={"window_start": iso(i)})
     incidents = client.get("/incidents").json()["incidents"]
     assert len(incidents) == 2                                    # windows 2-4 joined; window 11 is 35 min later
-    first, second = sorted(incidents, key=lambda x: x["first_seen"])
+    first, second = sorted(incidents, key=lambda x: x["first_window_start"])
     assert first["edge_count"] == 18 and first["target_count"] == 6
-    assert first["first_seen"] == iso(2) and first["last_seen"] == iso(4)
-    assert second["first_seen"] == iso(11)
+    assert first["first_window_start"] == iso(2) and first["last_window_start"] == iso(4)
+    assert second["first_window_start"] == iso(11)
+    # the console shows arrival times (wall clock, in arrival order), not the test data's 2025 times
+    assert first["first_seen"] <= first["last_seen"] < second["first_seen"]
+    assert first["first_seen"][:4] != "2025"
     assert first["source_ip"] == ATTACKER and first["technique_id"] == "T1190"
     assert first["technique_name"] == "Exploit Public-Facing Application" and first["tactic"] == "Initial Access"
     assert first["severity"] == "high" and first["low_confidence"] is False
@@ -100,9 +103,13 @@ def test_incident_list_shape(client):
     client.post("/detect", json={"window_start": iso(2)})
     body = client.get("/incidents").json()
     assert body["replay"] == {"window_start": iso(2), "window_index": 3, "window_count": 12,
-                              "first_window_start": iso(0), "last_window_start": iso(11), "day_starts": [iso(0)]}
+                              "first_window_start": iso(0), "last_window_start": iso(11), "day_starts": [iso(0)],
+                              "batch": 1, "cycle": 1, "events_total": 10, "attack_edges_total": 6}
     assert body["primary_model"] == "model_1" and body["threshold"] == 0.5
-    assert body["windows"] == [{"window_start": iso(2), "events": 10, "attack_edges": 6, "high_confidence_edges": 6}]
+    [w] = body["windows"]
+    seen = w.pop("seen_at")
+    assert w == {"window_start": iso(2), "batch": 1, "events": 10, "attack_edges": 6, "high_confidence_edges": 6}
+    assert seen.endswith("Z") and not seen.startswith("2025")       # arrival time on the live feed (wall clock)
 
 
 def test_incident_detail_with_fallback_explanation(client):
@@ -158,7 +165,7 @@ def test_missing_incident_is_404(client):
 def test_related_incidents_share_an_ip_within_an_hour(client):
     for i in range(12):
         client.post("/detect", json={"window_start": iso(i)})
-    first, second = sorted(client.get("/incidents").json()["incidents"], key=lambda x: x["first_seen"])
+    first, second = sorted(client.get("/incidents").json()["incidents"], key=lambda x: x["first_window_start"])
     detail = client.get(f"/incidents/{first['incident_id']}").json()
     assert detail["related_incident_ids"] == [second["incident_id"]]
 
@@ -290,3 +297,10 @@ def test_defense_evasion_falls_back_to_renamed_tactics(make_settings):
     assert result.evidence[0]["ref"] == "T1548"
     assert result.fallback_to_tactic is True
     assert any(e["level"] == "tactic" and e["ref"] == "G0002" for e in result.evidence)
+
+
+def test_every_incident_has_a_description_from_the_start(client):
+    client.post("/detect", json={"window_start": iso(2)})
+    [first] = client.get("/incidents").json()["incidents"]
+    assert first["summary_status"] == "draft"               # no one opened it, no LLM call yet
+    assert first["summary"].startswith(f"{first['source_ip']} contacted") and first["technique_id"] in first["summary"]

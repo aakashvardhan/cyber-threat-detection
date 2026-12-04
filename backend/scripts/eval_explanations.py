@@ -35,6 +35,10 @@ def load_env(path: Path) -> None:
     if not os.environ.get("API_KEY"):
         import secrets
         os.environ["API_KEY"] = secrets.token_hex(16)
+    # no login page and no background feed in an evaluation: the script calls /detect itself, in this process only
+    os.environ["LOGIN"] = "off"
+    os.environ["LIVE_AUTOSTART"] = "false"
+    os.environ["KB_SYNC_HOURS"] = "0"            # no CISA sync running beside the evaluation (Windows crash, app/native.py)
 
 
 def main() -> None:

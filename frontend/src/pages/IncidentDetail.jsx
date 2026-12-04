@@ -9,10 +9,9 @@ import KnowledgeGraph from '../components/KnowledgeGraph.jsx';
 import IncidentChat from '../components/IncidentChat.jsx';
 import Modal from '../components/Modal.jsx';
 import { WarnTriangle } from '../components/icons.jsx';
-import { fullName } from '../models/catalog.jsx';
 import { useReplay } from '../state/ReplayContext.jsx';
 import { downloadPdf, ReportDocument } from './ReportView.jsx';
-import { bytes, dateTime, hhmm, num, pct, plural, prob, service, shortDate, timeSpan } from '../utils/format.js';
+import { bytes, dateTime, hms, num, pct, plural, prob, service, timeSpan } from '../utils/format.js';
 import { byPriority, STATUSES, STATUS_LABEL, techniqueOf } from '../utils/incidents.js';
 
 // Incident detail. Three tabs: Attack and explanation (what happened and why it was flagged), Model analysis (the
@@ -37,8 +36,7 @@ const responseNotes = (inc) => (inc.activity || []).filter((a) => a.note && !a.r
 export default function IncidentDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { data: replayData, incidents, refresh: refreshList, notify } = useReplay();
-  const primaryModel = replayData?.primary_model ?? 'GraphSAGE';
+  const { incidents, refresh: refreshList, notify } = useReplay();
   const [inc, setInc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [actionError, setActionError] = useState(null);
@@ -205,8 +203,7 @@ export default function IncidentDetail() {
         <ErrorNote message={actionError} />
         {tab === 'attack' && <AttackTab inc={inc} mx={mx} onRegenerate={() => load({ refresh: true })} />}
         {tab === 'model' && (
-          <ModelAnalysis inc={inc} mx={mx} primary={primaryModel} saving={saving}
-            onUseTechnique={(t) => update({ technique_override: t === inc.technique_id ? null : t })} />
+          <ModelAnalysis inc={inc} mx={mx} />
         )}
         {tab === 'response' && (responseOpen
           ? <Response inc={inc} saving={saving} update={update} />
@@ -466,9 +463,13 @@ function CloseDialog({ inc, onCancel, update, saving, error }) {
 
 /* ---------------- Attack and explanation ---------------- */
 
+/** Citation numbers: the top-k chunks are [1]..[k]; knowledge-graph facts keep their IDs (G1, G2, ...). */
+const numberOf = (evidence) => Object.fromEntries(evidence.map((e) => [e.evidence_id, /^E\d+$/.test(e.evidence_id) ? Number(e.evidence_id.slice(1)) : e.evidence_id]));
+const citedOf = (evidence) => evidence.filter((e) => (e.cited != null ? e.cited : e.source !== 'graph'));
+
 function AttackTab({ inc, mx, onRegenerate }) {
   const active = new Set();
-  const evidenceNo = Object.fromEntries(inc.evidence.map((e, i) => [e.evidence_id, i + 1]));
+  const evidenceNo = numberOf(inc.evidence);
   return (
     <>
       <WindowGraph inc={inc} explained={mx?.status === 'ready' ? mx : null} />
@@ -484,19 +485,21 @@ function AttackTab({ inc, mx, onRegenerate }) {
   );
 }
 
-/** The explanation layer: cited explanation sentences and their evidence. */
+/** The explanation layer: one paragraph written from the top-k retrieved chunks, shown next to it with their
+    rank, source and similarity. Select a sentence to highlight the chunks it cites. */
 function WhyPanel({ inc, onRegenerate }) {
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState(null);
   const ex = inc.explanation || {};
   const sentences = ex.sentences || [];
-  const cited = sentences.filter((s) => s.citations?.length).length;
-  const active = new Set(sentences[selected]?.citations || []);
-  const evidenceNo = Object.fromEntries(inc.evidence.map((e, i) => [e.evidence_id, i + 1]));
+  const chunks = citedOf(inc.evidence);
+  const k = inc.retrieval_trace?.top_k ?? chunks.length;
+  const active = new Set(selected != null ? sentences[selected]?.citations || [] : []);
+  const evidenceNo = numberOf(inc.evidence);
   return (
         <section className="panel" style={{ flex: '3 1 620px', minWidth: 0 }} aria-label="Why it was flagged">
           <div className="panel-head">
             <h2>Why it was flagged</h2>
-            {ex.status === 'ready' && <span className="small muted">{cited} of {sentences.length} sentences cite evidence{ex.groundedness != null && ` · groundedness ${ex.groundedness.toFixed(2)}`}</span>}
+            {ex.status === 'ready' && <span className="small muted">Written from the top {num(k)} retrieved sources{ex.groundedness != null && ` · groundedness ${ex.groundedness.toFixed(2)}`}</span>}
           </div>
           <div className="panel-body">
             {ex.stale && (
@@ -510,48 +513,52 @@ function WhyPanel({ inc, onRegenerate }) {
               <div className="why-text">
                 {ex.status === 'generating' && (
                   <div className="generating">
-                    <span className="pulse" />Writing the explanation from {plural(inc.evidence.length, 'retrieved source')}. You can confirm or dismiss now; the evidence is on the right.
+                    <span className="pulse" />Writing the explanation from the top {plural(k, 'retrieved source')}. You can confirm or dismiss now; the sources are on the right.
                   </div>
                 )}
-                {sentences.map((s, i) => (
-                  <button key={i} className={`sentence ${i === selected ? 'is-selected' : ''}`} onClick={() => setSelected(i)} aria-pressed={i === selected}>
-                    {s.text}{' '}
-                    {s.citations?.length
-                      ? <span className="mono cite">{s.citations.map((c) => `[${evidenceNo[c] ?? c}]`).join(' ')}</span>
-                      : i === 0 && ex.mode === 'llm'
-                        ? <span className="from-data">From the incident data</span>
-                        : <span className="no-cite">No evidence cited</span>}
-                  </button>
-                ))}
+                {sentences.length > 0 && (
+                  <p className="why-paragraph">
+                    {sentences.map((s, i) => (
+                      <span key={i} role="button" tabIndex={0} className={`sentence-inline${i === selected ? ' is-selected' : ''}`}
+                        onClick={() => setSelected(i === selected ? null : i)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelected(i === selected ? null : i); } }}>
+                        {s.text}
+                        {s.citations?.length > 0 && <sup className="mono cite">{s.citations.map((c) => `[${evidenceNo[c] ?? c}]`).join('')}</sup>}
+                        {' '}
+                      </span>
+                    ))}
+                  </p>
+                )}
                 {ex.status === 'ready' && (
-                  <p className="small muted" style={{ padding: '6px 12px 0' }}>
-                    {ex.mode === 'llm' ? `Written by ${ex.model || 'the LLM'} from ${plural(inc.evidence.length, 'retrieved source')}.` : 'Evidence-only summary: no LLM is configured on the backend.'} Select a sentence to see its sources.
+                  <p className="small muted" style={{ padding: '6px 0 0' }}>
+                    {ex.mode === 'llm' ? `Written by ${ex.model || 'the LLM'}.` : 'Evidence-only summary: no LLM is configured on the backend.'} Select a sentence to highlight its sources.
                   </p>
                 )}
               </div>
               <div className="why-evidence">
-                <span className="small muted">Evidence</span>
-                {inc.evidence.map((e) => (
+                <span className="small muted">Top {num(chunks.length)} sources</span>
+                {chunks.map((e) => (
                   <article key={e.evidence_id} className={`evidence ${active.has(e.evidence_id) ? 'is-active' : ''}`}>
                     <div className="evidence-meta small">
                       <span className="mono" style={{ color: 'var(--accent)' }}>[{evidenceNo[e.evidence_id]}]</span>
-                      <span className="tag">{evidenceLabel(e, SOURCE_LABEL)}</span>
-                      {(() => {
-                        const level = LEVEL_LABEL[e.level] || 'Technique';
-                        return level !== evidenceLabel(e, SOURCE_LABEL) && <span className={`tag ${e.level === 'tactic' ? 'warn-text' : ''}`}>{level}</span>;
-                      })()}
-                      {e.score != null && e.source !== 'graph' && <span className="muted" style={{ marginLeft: 'auto' }} title="Similarity between the incident and this source (1 = exact technique match)">relevance <span className="mono">{e.score.toFixed(2)}</span></span>}
+                      <span className="tag">{e.source_label || evidenceLabel(e, SOURCE_LABEL)}</span>
+                      {e.similarity != null && (
+                        <span className="muted" style={{ marginLeft: 'auto' }}
+                          title={e.similarity_method === 'lexical' ? 'Word-overlap cosine similarity between the incident and this source' : 'Cosine similarity between the incident and this source (embedding model all-MiniLM-L6-v2)'}>
+                          similarity <span className="mono">{e.similarity.toFixed(2)}</span>
+                        </span>
+                      )}
                     </div>
                     <strong>{e.url ? <a href={e.url} target="_blank" rel="noreferrer">{e.title}</a> : e.title}</strong>
                     <p className="small muted clamp">{e.text}</p>
                   </article>
                 ))}
-                <p className="small muted">{inc.cve_status === 'applicable' ? 'CVE records were searched for this technique.' : 'No CVE applies to this technique.'}</p>
+                {!chunks.length && <p className="small muted">No sources were retrieved for this technique.</p>}
               </div>
             </div>
             <details className="trace">
-              <summary>How the evidence was found</summary>
-              <EvidenceFunnel trace={inc.retrieval_trace} explanation={ex} evidenceCount={inc.evidence.length} />
+              <summary>How the sources were found</summary>
+              <EvidenceFunnel trace={inc.retrieval_trace} explanation={ex} evidenceCount={chunks.length} />
             </details>
           </div>
         </section>
@@ -585,54 +592,6 @@ function MitrePanel({ inc }) {
   );
 }
 
-/** Techniques the traffic pattern itself matches, searched over all of ATT&CK without the model's technique. */
-function BehaviorPanel({ inc, saving, onUse }) {
-  const check = inc.retrieval_trace?.behavior_check;
-  if (!check) return null;            // older backend without the behaviour check
-  if (!check.candidates?.length) {
-    return (
-      <section className="panel" aria-label="Behaviour check">
-        <div className="panel-head"><h2>Behaviour check</h2></div>
-        <p className="panel-body small muted">No distinctive traffic pattern (scan, logins, web requests, large transfer) to compare with the model's technique.</p>
-      </section>
-    );
-  }
-  const current = techniqueOf(inc);
-  const alt = check.candidates[0];
-  return (
-    <section className="panel" aria-label="Behaviour check">
-      <div className="panel-head"><h2>Behaviour check</h2><span className="small muted">Traffic pattern vs all of ATT&amp;CK</span></div>
-      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {check.agrees_with_detector === false ? (
-          <div className="note note-warn">
-            The traffic looks more like <strong>{alt.technique_id} {alt.name}</strong> than the model's {inc.technique_id}. Verify before acting.
-          </div>
-        ) : (
-          <span className="small" style={{ color: 'var(--ok)' }}>The traffic pattern agrees with the model's technique.</span>
-        )}
-        <ul className="reading small muted">{check.reading.map((r) => <li key={r}>{r}</li>)}</ul>
-        <ol className="check-list">
-          {check.candidates.slice(0, 3).map((c) => (
-            <li key={c.technique_id}>
-              <span><span className="mono muted">{c.technique_id}</span> {c.name}
-                {c.technique_id === inc.technique_id && <span className="tag" style={{ marginLeft: 6 }}>model</span>}</span>
-              {c.technique_id !== current && (
-                <button className="btn btn-sm btn-ghost" disabled={saving} onClick={() => onUse(c.technique_id)}
-                  aria-label={`Use ${c.technique_id} as the technique`}>Use</button>
-              )}
-            </li>
-          ))}
-        </ol>
-        <details className="small muted">
-          <summary>Traffic facts searched</summary>
-          <p className="mono small" style={{ marginTop: 6 }}>{check.facts}</p>
-        </details>
-      </div>
-    </section>
-  );
-}
-
-/** GNNExplainer result for the incident's top edge; polls while the backend is computing it. */
 function useModelExplanation(id, edgeCount) {
   const [mx, setMx] = useState(null);
   useEffect(() => {
@@ -687,7 +646,7 @@ function ModelExplanationPanel({ mx, model }) {
         <div className="small">
           <span className="mono">{mx.edge.source_ip} → {mx.edge.destination_ip}</span>
           <span className="muted"> · attack probability </span><strong className="mono">{prob(mx.edge.attack_probability)}</strong>
-          <span className="muted"> · {hhmm(mx.edge.window_start)}</span>
+          {mx.edge.seen_at && <span className="muted"> · {hms(mx.edge.seen_at)}</span>}
         </div>
         <div>
           <h3 className="mini-head">This connection's features <span className="muted" style={{ fontWeight: 400 }}>· bars relative to the strongest</span></h3>
@@ -774,10 +733,10 @@ function EdgesTable({ edges }) {
       <div className="panel-head"><h2>Edges in this incident</h2><span className="small muted">{plural(edges.length, 'edge')}, newest first</span></div>
       <div className="table-scroll">
         <div style={{ minWidth: 760 }}>
-          <div className="edge-cols thead"><span>Window (UTC)</span><span>Target</span><span>Service</span><span>Connections</span><span>Bytes out / in</span><span>p</span></div>
+          <div className="edge-cols thead"><span>Arrived (UTC)</span><span>Target</span><span>Service</span><span>Connections</span><span>Bytes out / in</span><span>p</span></div>
           {newest.slice(0, shown).map((e) => (
             <div key={e.event_id} className="edge-cols trow mono">
-              <span className="muted">{shortDate(e.window_start)} {hhmm(e.window_start)}</span>
+              <span className="muted">{hms(e.seen_at || e.window_start)}</span>
               <span>{e.destination_ip}</span>
               <span>{service(e)}</span>
               <span>{num(e.traffic_features?.connection_count)}</span>
@@ -983,123 +942,23 @@ function describeActivity(inc) {
 
 /* ---------------- Model analysis ---------------- */
 
-const OTHER_MODELS = [
-  { key: 'GraphSAGE', input: 'graph' },
-  { key: 'HGT', input: 'graph' },
-  { key: 'Mistral-7B multi-LoRA', input: 'text' },
-  { key: 'Qwen2.5-7B QLoRA', input: 'text' },
-  { key: 'Laya', input: 'text' },
-  { key: 'GraphRAG detector (Llama 3.2 3B)', input: 'cases' },
-];
-const ABLATION = 'GraphRAG retrieval only';
-const INPUT_LABEL = { graph: 'window graph', text: 'text summary', cases: 'similar past cases' };
-
-function ModelAnalysis({ inc, mx, primary, saving, onUseTechnique }) {
+/** Why the model flagged it (GNNExplainer) and its technique candidates. No model names: the analyst needs the
+    reasons, not which model produced them. */
+function ModelAnalysis({ inc, mx }) {
   return (
     <>
-      <h2 className="section-title" style={{ marginTop: 0 }}>Live model · {fullName(primary)}</h2>
+      <h2 className="section-title" style={{ marginTop: 0 }}>Why the model flagged it</h2>
       {mx && mx.status !== 'unavailable' ? (
         <div className="row-wrap">
-          <div style={{ flex: '3 1 520px', minWidth: 0 }}><ModelExplanationPanel mx={mx} model={fullName(primary)} /></div>
-          <div style={{ flex: '2 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 24 }}>
-            <MitrePanel inc={inc} />
-            <BehaviorPanel inc={inc} saving={saving} onUse={onUseTechnique} />
-          </div>
+          <div style={{ flex: '3 1 520px', minWidth: 0 }}><ModelExplanationPanel mx={mx} model="the model" /></div>
+          <div style={{ flex: '2 1 340px', minWidth: 0 }}><MitrePanel inc={inc} /></div>
         </div>
       ) : (
         <div className="row-wrap">
           <div style={{ flex: '1 1 380px', minWidth: 0 }}><MitrePanel inc={inc} /></div>
-          <div style={{ flex: '1 1 380px', minWidth: 0 }}><BehaviorPanel inc={inc} saving={saving} onUse={onUseTechnique} /></div>
         </div>
       )}
-      <OtherModels inc={inc} primary={primary} />
     </>
   );
 }
 
-function OtherModels({ inc, primary }) {
-  const byModel = Object.fromEntries(inc.models.map((m) => [m.model, m]));
-  const rows = OTHER_MODELS.filter((d) => d.key !== primary);
-  const present = [primary, ...rows.map((d) => d.key)].filter((k) => byModel[k]);
-  const attack = present.filter((k) => byModel[k].label === 'attack').length;
-  const votes = {};
-  present.forEach((k) => { const t = byModel[k].technique_id; if (t) votes[t] = (votes[t] || 0) + 1; });
-  const ranked = Object.entries(votes).sort((a, b) => b[1] - a[1]);
-  const live = inc.technique_id;
-  const ablation = byModel[ABLATION];
-  const na = (why) => <span className="muted" title={why}>n/a</span>;
-  const x = (p) => `${Math.max(0, Math.min(1, (Number(p) - 0.5) / 0.5)) * 100}%`;
-  return (
-    <section className="panel" aria-label="Other models">
-      <div className="panel-head">
-        <h2>Other models</h2>
-        {present.length > 0 && <span className="small muted">{attack} of {present.length} say attack · {votes[live] ?? 0} name {live}</span>}
-      </div>
-      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        {ranked.length > 0 && (
-          <div>
-            <span className="small muted">Technique votes (all models, including the live one)</span>
-            <div className="votes">
-              {ranked.map(([t, n]) => (
-                <span key={t} className={`vote${t === live ? ' is-live' : ''}`}>
-                  <span className="mono">{t}</span><span className="vote-bar" style={{ width: `${(n / present.length) * 100}%` }} /><span className="mono">×{n}</span>
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-        <div className="dots" aria-label="Attack probability by model">
-          <div className="dots-axis small muted"><span>0.5</span><span>0.75</span><span>1.0</span></div>
-          {present.map((k) => (
-            <div key={k} className="dots-row">
-              <span className="dots-name">{fullName(k)}{k === primary && <span className="tag" style={{ marginLeft: 6 }}>live</span>}</span>
-              <span className="dots-track">
-                <span className={`dots-dot${byModel[k].technique_id && byModel[k].technique_id !== live ? ' is-other' : ''}`}
-                  style={{ left: x(byModel[k].attack_probability) }} title={`${prob(byModel[k].attack_probability)} · ${byModel[k].technique_id ?? 'no technique'}`} />
-              </span>
-            </div>
-          ))}
-        </div>
-        <div className="table-scroll">
-          <div style={{ minWidth: 760 }}>
-            <div className="model-cols thead"><span>Model</span><span>Verdict</span><span>Attack probability</span><span>Top technique</span><span>Confidence</span></div>
-            {rows.map((def) => {
-              const m = byModel[def.key];
-              if (!m) {
-                return (
-                  <div key={def.key} className="model-cols trow is-missing">
-                    <span className="model-name">{fullName(def.key)}</span>
-                    <span className="small muted" style={{ gridColumn: '2 / -1' }}>
-                      {def.input === 'text' ? 'Not evaluated: none of these edges are in the sample this model was scored on.' : 'No outputs loaded for this model.'}
-                    </span>
-                  </div>
-                );
-              }
-              const differs = m.technique_id && live && m.technique_id !== live;
-              return (
-                <div key={def.key} className="model-cols trow">
-                  <span className="model-name">{fullName(def.key)}<span className="small muted model-input">{INPUT_LABEL[def.input]}</span></span>
-                  <span>{m.label === 'attack' ? <span style={{ color: 'var(--sev-high)', fontWeight: 600 }}>Attack</span> : 'Normal'}</span>
-                  <span className="mono">{prob(m.attack_probability)}</span>
-                  <span className="mono" style={differs ? { color: 'var(--sev-medium)', fontWeight: 600 } : undefined}
-                    title={differs ? `The live model says ${live}` : undefined}>{m.technique_id ?? '—'}</span>
-                  <span className="mono">{m.confidence != null ? prob(m.confidence) : na(def.input !== 'graph' ? 'Answers with labels, not per-technique scores' : 'No technique score for this edge')}</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-        {ablation && (
-          <details className="small muted">
-            <summary>Ablation: GraphRAG retrieval only</summary>
-            <p style={{ margin: '6px 0 0' }}>The GraphRAG detector's retrieval step without the LLM says <strong>{ablation.label}</strong> at {prob(ablation.attack_probability)}, technique <span className="mono">{ablation.technique_id ?? '—'}</span>.</p>
-          </details>
-        )}
-        <details className="small muted">
-          <summary>About these models</summary>
-          <p style={{ margin: '6px 0 0' }}>GraphSAGE and the Hierarchical Graph Transformer read the 5-minute window graph; Mistral, Qwen and Laya read a text summary of each connection; the GraphRAG detector retrieves similar past attack cases and lets Llama 3.2 3B decide. Mistral and Qwen were scored on a 7,882-edge sample of the test set, so they only appear when the incident includes sampled edges. Full metrics and training details are on the Models page.</p>
-        </details>
-      </div>
-    </section>
-  );
-}

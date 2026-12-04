@@ -1,16 +1,20 @@
 openapi: 3.0.3
 info:
   title: Threat Detection Console API
-  version: 0.11.0
+  version: 0.12.0
   description: |
     Backend API for the analyst console (CS/DATA 298B, Team 3).
 
-    - Detection runs live as the browser replays the test traffic window by window (`POST /detect`).
+    - Detection runs on a simulated live feed: the backend plays the held-out test traffic as batches (one 5-minute
+      window each) at x1-x8 batches per second, stamps every batch with its arrival time, and starts over when the
+      data runs out (`/live`). The console shows arrival times; the data's own times stay internal.
     - RAG + LLM run the first time an incident is opened, then the result is cached (`GET /incidents/{id}`).
     - Follow-up questions about an incident are answered from fresh retrieval with citations (`/incidents/{id}/chat`).
     - Evaluation and knowledge-base numbers are computed offline (`GET /metrics`).
-    - Filtering, sorting and charts run in the browser. Reports are saved snapshots (`/reports`), and the
-      high-confidence level is a shared console setting (`/settings`).
+    - Filtering, sorting and charts run in the browser. Reports are saved snapshots (`/reports`), and each analyst
+      has their own alert threshold (`/settings`).
+    - Roles: analysts work on the live feed, incidents and reports; admin actions (accounts, the live model, the
+      knowledge base, `/system`) answer 403 `Only an admin can do this` for analysts.
 
     One graph model runs live (GraphSAGE by default; `POST /models/active` switches to HGT and restarts
     the replay). Outputs of every model for the Research tab are precomputed for the test split and
@@ -46,7 +50,7 @@ tags:
   - name: Reports
     description: Saved investigation and summary reports (snapshots)
   - name: Settings
-    description: Console settings shared by every user
+    description: Your alert threshold, and the System status card (admins)
   - name: Auth
     description: Opt-in login (CONSOLE_USERS)
 
@@ -692,6 +696,8 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/AdminOnly'
         '409':
           description: Already in the knowledge base (same source link or title)
           content:
@@ -726,6 +732,8 @@ paths:
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/AdminOnly'
         '404':
           description: No such added report
           content:
@@ -743,6 +751,8 @@ paths:
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/AdminOnly'
         '409':
           description: A sync is already running
           content:
@@ -758,7 +768,7 @@ paths:
     post:
       tags: [Models]
       operationId: setActiveModel
-      summary: Switch the live model (graphsage or hgt); the replay restarts from the first window
+      summary: Switch the live model (graphsage or hgt; admins); the feed restarts from the first batch
       description: |
         Every incident comes from the live model, so switching clears incidents and restarts the replay.
         Offline models (the LLMs) cannot run live (400). A graph model whose checkpoint is missing
@@ -777,6 +787,8 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/AdminOnly'
         '409':
           description: The model's checkpoint could not be loaded
           content:
@@ -1033,7 +1045,7 @@ paths:
     get:
       tags: [Settings]
       operationId: getSettings
-      summary: The console settings (high-confidence level)
+      summary: Your alert threshold (your own, or the console default until you change it)
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -1045,7 +1057,7 @@ paths:
     put:
       tags: [Settings]
       operationId: updateSettings
-      summary: Change the high-confidence level (0.50-0.98); detection itself is unchanged
+      summary: Change your alert threshold (0.50-0.98), saved on your account; detection itself is unchanged
       requestBody:
         required: true
         content:
@@ -1064,6 +1076,22 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ConsoleSettings' }
+
+  /system:
+    get:
+      tags: [Settings]
+      operationId: getSystemStatus
+      summary: System status (admins) - each part of the system and whether it is working
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/AdminOnly'
+        '200':
+          description: Components
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemStatus' }
 
   /reports:
     get:
@@ -1282,6 +1310,11 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    AdminOnly:
+      description: Only an admin can do this (the account is an analyst)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     ValidationFailed:
       description: Request body or parameters failed validation (FastAPI default format)
       content:
@@ -1332,10 +1365,12 @@ components:
       properties:
         running: { type: boolean }
         finished: { type: boolean }
-        speed: { type: integer, enum: [1, 60, 300, 1200], description: Multiple of real time (1 = one 5-minute window every 5 minutes) }
+        speed: { type: integer, enum: [1, 2, 4, 8], description: 'Batches per second (x1 ... x8; x4 by default). One batch = one 5-minute window of the test traffic' }
         speeds: { type: array, items: { type: integer } }
-        interval_s: { type: number, example: 1.0 }
+        interval_s: { type: number, example: 0.25 }
         error: { type: string, nullable: true }
+        batches: { type: integer, description: Batches processed so far (all cycles) }
+        cycle: { type: integer, description: Pass over the test data; the feed starts over when it runs out }
         scenarios:
           type: array
           items:
@@ -1468,6 +1503,21 @@ components:
         default_high_confidence: { type: number, example: 0.8 }
         updated_at: { type: string, format: date-time, nullable: true }
         updated_by: { type: string, nullable: true }
+        personal: { type: boolean, description: True when this is the signed-in analyst's own threshold }
+    SystemStatus:
+      type: object
+      required: [checked_at, components]
+      properties:
+        checked_at: { type: string, format: date-time }
+        components:
+          type: array
+          items:
+            type: object
+            required: [name, status]
+            properties:
+              name: { type: string, example: Knowledge graph }
+              status: { type: string, enum: [ok, degraded, off, stopped, error] }
+              detail: { type: string, example: Neo4j }
     ReportListItem:
       type: object
       required: [report_id, type, title, created_at, incident_count]
@@ -1591,12 +1641,19 @@ components:
           description: >
             First recorded window of each day. The test split has gaps, so windows are not evenly spaced and a day
             may start later than 00:00; use these for "jump to day" and the period bounds, not window_count x 5 min.
+        batch: { type: integer, description: Batches processed so far (all cycles) }
+        cycle: { type: integer, description: Pass over the test data }
+        events_total: { type: integer, description: Edges scored so far (all batches) }
+        attack_edges_total: { type: integer, description: Of which flagged as attacks }
 
     WindowStats:
       type: object
       required: [window_start, events, attack_edges]
+      description: One batch of the live feed (the latest 720 are sent), in arrival order.
       properties:
-        window_start: { type: string, format: date-time }
+        window_start: { type: string, format: date-time, description: The test data's window (repeats in a later cycle) }
+        batch: { type: integer, description: Arrival order; the key }
+        seen_at: { type: string, format: date-time, description: When the batch arrived (wall clock); shown in the console }
         events: { type: integer }
         attack_edges: { type: integer }
         high_confidence_edges:
@@ -1611,6 +1668,7 @@ components:
       properties:
         event_id: { type: string, example: uwf-test-135942 }
         window_start: { type: string, format: date-time }
+        seen_at: { type: string, format: date-time, description: When its batch arrived }
         destination_ip: { type: string }
         service: { type: string, nullable: true }
         port: { type: integer, nullable: true }
@@ -1630,8 +1688,10 @@ components:
         low_confidence: { type: boolean, description: 'True when the probability is within 0.10 of `threshold`' }
         target_count: { type: integer, description: Distinct destination IPs }
         edge_count: { type: integer }
-        first_seen: { type: string, format: date-time }
+        first_seen: { type: string, format: date-time, description: When the incident's first batch arrived (wall clock) }
         last_seen: { type: string, format: date-time }
+        first_window_start: { type: string, format: date-time, description: The test data's own time of the first window }
+        last_window_start: { type: string, format: date-time }
         status:
           allOf: [{ $ref: '#/components/schemas/IncidentStatus' }]
           description: Only present when the PATCH endpoint is built
@@ -1647,6 +1707,15 @@ components:
         dismiss_reason: { type: string, description: Why the incident was dismissed as a false positive }
         conclusion: { type: string, description: Written when the incident was closed }
         final_report_id: { type: string, description: The latest final report (written on close) }
+        summary:
+          type: string
+          description: >-
+            One sentence on what happened and why it was flagged. Every incident has one from the moment it is created
+            (draft: from the incident record); it is replaced by the AI summary written from the top-k retrieved chunks
+            (ready), in the background for new high-confidence incidents and otherwise when first opened.
+        summary_status: { type: string, enum: [ready, generating, draft] }
+        handled_by: { type: string, description: Who closed or dismissed the incident }
+        handled_at: { type: string, format: date-time }
         edges_preview:
           type: array
           maxItems: 3
@@ -1728,6 +1797,11 @@ components:
         score: { type: number }
         url: { type: string, nullable: true }
         origin: { type: string, enum: [upload, cisa], nullable: true, description: 'Set when the passage comes from a report added on the Knowledge base page' }
+        rank: { type: integer, description: 'Cited chunks (E1..Ek): place in the retrieval order, 1 = best' }
+        similarity: { type: number, description: Cosine similarity between the incident query and the chunk }
+        similarity_method: { type: string, enum: [embedding, lexical] }
+        source_label: { type: string, example: CTI-HAL, description: 'MITRE, Procedure, CTI-HAL, CISA, Uploaded report, CVE or Knowledge graph' }
+        cited: { type: boolean, description: 'True for the top-k chunks the explanation is written from (E1..Ek); knowledge-graph facts (G1..) are not cited' }
 
     Sentence:
       type: object
@@ -1752,8 +1826,10 @@ components:
         mode: { type: string, enum: [llm, fallback], description: '`fallback` = local synthesis without an LLM (demo behaviour without a key)' }
         latency_ms: { type: integer }
         groundedness: { type: number, minimum: 0, maximum: 1 }
+        summary: { type: string, description: 'One sentence for the Incidents list; the sentences are its longer version' }
         sentences:
           type: array
+          description: One paragraph (3-4 sentences) citing the top-k chunks
           items: { $ref: '#/components/schemas/Sentence' }
         next_steps:
           type: array
@@ -1902,6 +1978,10 @@ components:
         incident_id: { type: string }
         window_start: { type: string, format: date-time }
         windows: { type: array, items: { type: string, format: date-time }, description: All windows of the incident }
+        seen_at:
+          type: object
+          additionalProperties: { type: string, format: date-time }
+          description: window_start -> when that window arrived on the live feed (shown instead of the data's time)
         threshold: { type: number, description: Detector threshold; edges at or above it are flagged }
         source_ip: { type: string }
         window_edge_count: { type: integer, description: Edges in the whole window before truncation }

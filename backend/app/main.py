@@ -1,4 +1,4 @@
-"""Threat Detection Console API (docs/api/openapi.yaml, v0.8.0).
+"""Threat Detection Console API (docs/api/openapi.yaml, v0.12.0).
 
 Run (from backend/): uvicorn app.main:create_app --factory --reload --port 8000
 """
@@ -39,10 +39,12 @@ from app.replay_data import ReplayData
 from app.vector_store import VectorStore, procedures_from_stix
 from app.gnn_explain import ModelExplainer
 from app.research import ModelOutputs, load_metrics
+from app.summaries import SummaryQueue
 from app.timeutil import iso, now_iso
 
 log = logging.getLogger(__name__)
 DEMO_KNOWLEDGE = DEMO_DATA / "rag" / "processed"
+MAX_WINDOWS = 720        # batches sent to the Overview (3 minutes at x4)
 
 
 @dataclass
@@ -66,6 +68,7 @@ class AppState:
     reports: ReportStore | None = None          # Reports page (saved snapshots)
     final_reports: object | None = None         # final reports written when an incident is closed
     live: LiveFeed | None = None                # the backend-driven live feed (Overview)
+    summaries: SummaryQueue | None = None       # background summaries of new high-confidence incidents
     library: KnowledgeLibrary | None = None     # reports added on the Knowledge base page
     graph_cache: dict = field(default_factory=dict)   # technique -> neighbourhood (Knowledge base, Graph tab)
     # Idempotency-Key of recent edits -> incident id, so a retried PATCH is recorded once (#61 review)
@@ -122,7 +125,24 @@ def build_state(settings: Settings) -> AppState:
     state.final_reports = FinalReports(
         lambda s, body, actor, **kw: build_report(s, body, actor, detail_fn=lambda st, i: incident_detail(st, i, False),
                                                   summary_fn=incident_summary, wait_s=s.settings.report_wait_s, **kw))
-    state.live = LiveFeed(replay_data, lambda: state.controller, settings.live_speed)
+    state.live = LiveFeed(replay_data, lambda: state.controller, settings.live_speed, loop=settings.live_loop)
+    state.live.idle_pause_s = settings.live_idle_pause_s
+
+    def start_summary(incident_id: str) -> bool:
+        incident = state.controller.state.incidents.get(incident_id)
+        if incident is None or incident.explanation is not None:
+            return False
+        state.explanations.view(incident)
+        return True
+
+    def probability_of(incident_id: str) -> float:
+        incident = state.controller.state.incidents[incident_id]
+        return max(e.attack_probability for e in incident.edges)
+
+    state.summaries = SummaryQueue(start_summary, settings.summary_per_minute,
+                                   lambda: state.console.high_confidence if state.console else 0.8,
+                                   wait_fn=state.explanations.rate_limit_wait)
+    state.live.on_batch = lambda result: state.summaries.offer(result.get("new_incident_ids", []), probability_of)
     library.graph = graph_rag
     if graph_rag is not None:             # link reports to every ATT&CK technique in the graph, not only the lookup's
         names = {n: {"name": v["name"]} for n, v in graph_rag.graph.nodes.items() if v.get("type") == "Technique"}
@@ -243,19 +263,56 @@ def incident_summary(state: AppState, incident: Incident) -> dict:
         "low_confidence": abs(max_probability - threshold) <= 0.10,
         "target_count": len({e.destination_ip for e in incident.edges}),
         "edge_count": incident.edge_count,
-        "first_seen": iso(incident.first_window),
-        "last_seen": iso(incident.last_window),
+        "first_seen": incident.first_seen,            # arrival on the live feed (wall clock): shown in the console
+        "last_seen": incident.last_seen,
+        "first_window_start": iso(incident.first_window),   # the test data's own times (internal)
+        "last_window_start": iso(incident.last_window),
         "status": incident.status,
+        **summary_of(incident, state.kb),
+        **handled(incident),
         "technique_override": incident.technique_override,
         "mitigations_applied": list(incident.mitigations_applied),
         "custom_mitigations": list(incident.custom_mitigations),
         "dismiss_reason": incident.dismiss_reason,
         "conclusion": incident.conclusion,
         "final_report_id": incident.final_report_id,
-        "edges_preview": [{"event_id": e.event_id, "window_start": iso(e.window_start),
+        "edges_preview": [{"event_id": e.event_id, "window_start": iso(e.window_start), "seen_at": e.seen_at,
                            "destination_ip": e.destination_ip, "service": e.service, "port": e.port,
                            "attack_probability": _round(e.attack_probability)} for e in preview],
     }
+
+
+def summary_of(incident: Incident, kb: KnowledgeBase | None = None) -> dict:
+    """The one-sentence description for the Incidents list. Every incident has one as soon as it is created: a short
+    description from the incident record (instant, no LLM); it is replaced by the AI summary written from the top-k
+    retrieved chunks once that is ready (background for new high-confidence incidents, else when first opened)."""
+    explanation = incident.explanation or {}
+    if explanation.get("status") == "ready" and explanation.get("summary"):
+        return {"summary": explanation["summary"], "summary_status": "ready"}
+    return {"summary": instant_summary(incident, kb),
+            "summary_status": "generating" if explanation.get("status") == "generating" else "draft"}
+
+
+def instant_summary(incident: Incident, kb: KnowledgeBase | None) -> str:
+    targets = len({e.destination_ip for e in incident.edges})
+    ports = sorted({e.port for e in incident.edges if e.port is not None})
+    technique = incident.effective_technique
+    name = kb.technique_name(technique) if kb is not None else technique
+    tactic = incident.tactic(kb)[0] if kb is not None else None
+    p = min(0.99, max(e.attack_probability for e in incident.edges))
+    port_text = f" on port{'s' if len(ports) > 1 else ''} {', '.join(map(str, ports[:3]))}{'…' if len(ports) > 3 else ''}" if ports else ""
+    what = f"{technique} {name}" if name and name != technique else technique
+    return (f"{incident.source_ip} contacted {targets} host{'s' if targets != 1 else ''}{port_text} in "
+            f"{incident.edge_count} connection{'s' if incident.edge_count != 1 else ''}, a pattern that matches {what}"
+            f"{f' ({tactic})' if tactic and tactic != 'Unknown' else ''}; attack probability {p:.2f}.")
+
+
+def handled(incident: Incident) -> dict:
+    """Who closed or dismissed the incident, and when (the latest status change), for the history tabs."""
+    if incident.status not in ("closed", "dismissed"):
+        return {"handled_by": None, "handled_at": None}
+    entry = next((a for a in reversed(incident.activity) if a.get("status") == incident.status), None)
+    return {"handled_by": entry.get("actor") if entry else None, "handled_at": entry.get("at") if entry else None}
 
 
 def related_incidents(state: AppState, incident: Incident) -> list[str]:
@@ -263,7 +320,7 @@ def related_incidents(state: AppState, incident: Incident) -> list[str]:
     ips = {incident.source_ip} | {e.destination_ip for e in incident.edges}
     related = []
     for other in list(state.controller.state.incidents.values()):
-        if other.incident_id == incident.incident_id:
+        if other.incident_id == incident.incident_id or other.cycle != incident.cycle:
             continue
         other_ips = {other.source_ip} | {e.destination_ip for e in other.edges}
         overlap = other.first_window <= incident.last_window + window and incident.first_window <= other.last_window + window
@@ -283,7 +340,7 @@ def incident_detail(state: AppState, incident: Incident, refresh: bool) -> dict:
     edges = []
     for edge in sorted(incident.edges, key=lambda e: (e.window_start, e.event_id)):
         row = data.frame.iloc[edge.row]
-        edges.append({"event_id": edge.event_id, "window_start": iso(edge.window_start),
+        edges.append({"event_id": edge.event_id, "window_start": iso(edge.window_start), "seen_at": edge.seen_at,
                       "destination_ip": edge.destination_ip, "attack_probability": _round(edge.attack_probability),
                       "traffic_features": data.traffic_features(row)})
 
@@ -316,12 +373,24 @@ def incident_detail(state: AppState, incident: Incident, refresh: bool) -> dict:
 # ------------------------------------------------------------------ app
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    app = FastAPI(title="Threat Detection Console API", version="0.11.0",
+    app = FastAPI(title="Threat Detection Console API", version="0.12.0",
                   description="Backend for the analyst console (CS/DATA 298B, Team 3).")
     # credentials: the login cookie in local development, where the frontend (5173) and the API (8000) differ
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials="*" not in settings.cors_origins,
                        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["*"])
     app.state.app_state = build_state(settings)
+
+    @app.on_event("shutdown")
+    def stop_background_work() -> None:
+        """Ctrl+C stops at once: the live feed and the summary queue stop, and queued LLM jobs are dropped instead
+        of being waited for (each can take a minute when the provider rate-limits)."""
+        st = app.state.app_state
+        if st.live is not None:
+            st.live.close()
+        if st.summaries is not None:
+            st.summaries.close()
+        st.explanations.pool.shutdown(wait=False, cancel_futures=True)
+        st.model_explainer.pool.shutdown(wait=False, cancel_futures=True)
 
     def get_state(request: Request) -> AppState:
         return request.app.state.app_state
@@ -352,9 +421,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request.state.role = account["role"]
 
     def require_admin(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+        """Admin actions (accounts, the live model, the knowledge base). With login off there are no roles."""
         require_key(request, x_api_key)
         if sessions.enabled and getattr(request.state, "role", None) != "admin":
-            raise HTTPException(status_code=403, detail="Only an admin can manage accounts")
+            raise HTTPException(status_code=403, detail="Only an admin can do this")
+
+    def alert_level(request: Request, state: AppState) -> float:
+        """The signed-in analyst's own high-confidence level, else the console default."""
+        default = state.console.high_confidence
+        value = directory.preference(getattr(request.state, "user", None), "high_confidence")
+        return float(value) if isinstance(value, (int, float)) else default
 
     def require_session(request: Request, x_api_key: str | None = Header(default=None)) -> dict:
         """Signed in, even with a temporary password still to change (for /auth/password)."""
@@ -489,6 +565,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "detector": state.detector.name, "windows": len(state.replay_data),
                 "replay_source": state.replay_data.source, "llm_provider": state.settings.llm_provider}
 
+    @app.get("/system", response_model=schemas.SystemStatus, tags=["Settings"], dependencies=[Depends(require_admin)],
+             responses={401: {"model": schemas.Error}, 403: {"model": schemas.Error}})
+    def system_status(state: AppState = Depends(get_state)):
+        """What the System status card shows (admins): each part of the system and whether it is working."""
+        s, kb = state.settings, state.kb
+        dynamo = "dynamo" in str(getattr(state.store, "name", "")).lower()
+        pending = len(getattr(state.store, "pending", {}) or {})
+        sync = state.library.sync_status()
+        graph = state.graph_rag
+        live = state.live.status() if state.live is not None else {}
+        components = [
+            {"name": "Backend API", "status": "ok", "detail": f"v{app.version}"},
+            {"name": "Live detector", "status": "ok" if state.detector.name != "heuristic-fallback" else "degraded",
+             "detail": state.detector.display_name if hasattr(state.detector, "display_name") else state.detector.name},
+            {"name": "Live feed", "status": "ok" if live.get("running") else "stopped",
+             "detail": f"x{live.get('speed')} · {live.get('batches', 0)} batches" + (f" · {live['error']}" if live.get("error") else "")},
+            {"name": "Incident store", "status": ("degraded" if pending else "ok") if dynamo else "degraded",
+             "detail": (f"DynamoDB · {pending} writes waiting to retry" if pending else "DynamoDB") if dynamo
+             else "in memory: work is lost on restart"},
+            {"name": "Knowledge graph", "status": "ok" if graph is not None else "off",
+             "detail": ("Neo4j" if graph.store.name == "neo4j" else "in memory (NetworkX)") if graph is not None else "GraphRAG off"},
+            {"name": "Vector index", "status": "ok" if kb.vector is not None else "degraded",
+             "detail": f"Chroma · {kb.vector.model_name}" if kb.vector is not None else "token overlap only"},
+            {"name": "LLM", "status": "ok" if state.explanations.client.enabled else "off",
+             "detail": f"{s.llm_provider} · {s.llm_model}" if state.explanations.client.enabled else "evidence-only mode"},
+            {"name": "Threat-intel sync",
+             "status": "degraded" if sync.get("last_error") else "ok" if sync.get("enabled") else "off",
+             "detail": (f"CISA every {s.kb_sync_hours:g} h" if sync.get("enabled") else "Sync now only")
+                       + (" · last attempt failed" if sync.get("last_error") else "")},
+        ]
+        return {"checked_at": now_iso(), "components": components}
+
     @app.post("/detect", response_model=schemas.DetectResponse, tags=["Replay"],
               dependencies=[Depends(require_key)],
               responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
@@ -500,14 +608,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/live", response_model=schemas.LiveStatus, tags=["Replay"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
-    def live_status(state: AppState = Depends(get_state)):
+    def live_status(request: Request, state: AppState = Depends(get_state)):
         """The backend-driven live feed: running or paused, its speed (multiple of real time) and the attack
         scenarios still ahead in the replay."""
+        if getattr(request.state, "role", None) != "admin":
+            state.live.watched()
         return state.live.status()
 
     @app.put("/live", response_model=schemas.LiveStatus, tags=["Replay"],
              dependencies=[Depends(require_key)], responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}})
     def live_update(body: schemas.LiveUpdate, state: AppState = Depends(get_state)):
+        state.live.watched()
         try:
             return state.live.update(running=body.running, speed=body.speed)
         except ValueError as exc:
@@ -529,10 +640,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/incidents", response_model=schemas.IncidentList, tags=["Incidents"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
-    def list_incidents(state: AppState = Depends(get_state)):
+    def list_incidents(request: Request, state: AppState = Depends(get_state)):
+        if getattr(request.state, "role", None) != "admin" and state.live is not None:
+            state.live.watched()                 # an analyst console is open (admins do not keep the feed going)
         replay = state.controller.state
         last = replay.last_window
-        level = state.console.high_confidence
+        level = alert_level(request, state)
         cut = max(state.detector.threshold, level)
 
         def high_edges(result) -> int:
@@ -546,13 +659,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        "window_count": len(state.replay_data),
                        "first_window_start": iso(state.replay_data.windows[0]) if len(state.replay_data) else None,
                        "last_window_start": iso(state.replay_data.windows[-1]) if len(state.replay_data) else None,
-                       "day_starts": [iso(d) for d in state.replay_data.day_starts]},
+                       "day_starts": [iso(d) for d in state.replay_data.day_starts],
+                       "batch": replay.batch_count, "cycle": replay.cycle,
+                       "events_total": replay.total_events, "attack_edges_total": replay.total_attack_edges},
             "primary_model": state.primary_model,
             "threshold": state.detector.threshold,
             "high_confidence": level,
-            "windows": [{"window_start": iso(w), "events": replay.results[w].events,
-                         "attack_edges": replay.results[w].attack_edges,
-                         "high_confidence_edges": high_edges(replay.results[w])} for w in list(replay.order)],
+            # one entry per batch, in arrival order (the latest MAX_WINDOWS); batch is the key, seen_at the time shown
+            "windows": [{"window_start": iso(b["window"]), "batch": b["batch"], "seen_at": b["seen_at"],
+                         "events": replay.results[b["window"]].events,
+                         "attack_edges": replay.results[b["window"]].attack_edges,
+                         "high_confidence_edges": high_edges(replay.results[b["window"]])}
+                        for b in list(replay.batches)[-MAX_WINDOWS:]],
             # copies: the live feed thread adds windows and incidents while this runs
             "incidents": [incident_summary(state, i) for i in list(replay.incidents.values())],
         }
@@ -695,8 +813,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_models(state: AppState = Depends(get_state)):
         return models_view(state)
 
-    @app.post("/models/active", response_model=schemas.ModelList, tags=["Models"], dependencies=[Depends(require_key)],
-              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
+    @app.post("/models/active", response_model=schemas.ModelList, tags=["Models"], dependencies=[Depends(require_admin)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                         409: {"model": schemas.Error}})
     def set_active_model(body: schemas.ModelSwitch, state: AppState = Depends(get_state)):
         """Switch the live detector (GraphSAGE or HGT). The replay restarts from the first window."""
         return switch_model(state, body.model)
@@ -726,15 +845,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/settings", response_model=schemas.ConsoleSettingsView, tags=["Settings"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
-    def get_settings(state: AppState = Depends(get_state)):
-        return state.console.view()
+    def get_settings(request: Request, state: AppState = Depends(get_state)):
+        """Your alert threshold (each analyst has their own; the console default until you change it)."""
+        view = state.console.view()
+        user = getattr(request.state, "user", None)
+        mine = directory.preference(user, "high_confidence")
+        if isinstance(mine, (int, float)):
+            view.update(high_confidence=float(mine), updated_at=directory.preference(user, "high_confidence_at"),
+                        updated_by=user)
+        return {**view, "personal": isinstance(mine, (int, float))}
 
     @app.put("/settings", response_model=schemas.ConsoleSettingsView, tags=["Settings"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 422: {"model": schemas.Error}})
     def put_settings(body: schemas.ConsoleSettingsUpdate, request: Request, state: AppState = Depends(get_state)):
-        """Change the high-confidence level (0.50-0.98). Detection itself is unchanged: the live model's threshold
-        still decides which edges are attacks."""
-        return state.console.update(body.high_confidence, actor_of(request))
+        """Change your alert threshold (0.50-0.98): incidents at or above it count as high-confidence for you
+        (alerts, red counts and bars). It is saved on your account and changes nothing for other analysts. With
+        login off it is the console-wide level. Detection itself is unchanged."""
+        user = getattr(request.state, "user", None)
+        if sessions.enabled and user and directory.get(user) is not None:
+            if body.high_confidence is not None:
+                directory.set_preference(user, "high_confidence", round(float(body.high_confidence), 2))
+                directory.set_preference(user, "high_confidence_at", now_iso())
+            return get_settings(request, state)
+        return {**state.console.update(body.high_confidence, actor_of(request)), "personal": False}
 
     @app.get("/knowledge-base", response_model=schemas.KnowledgeCatalog, tags=["Research"],
              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}})
@@ -768,8 +901,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"documents": state.library.listing(), "sync": state.library.sync_status()}
 
     @app.post("/knowledge-base/documents", response_model=schemas.AddedDocument, status_code=201, tags=["Research"],
-              dependencies=[Depends(require_key)],
-              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 409: {"model": schemas.Error},
+              dependencies=[Depends(require_admin)],
+              responses={400: {"model": schemas.Error}, 401: {"model": schemas.Error}, 403: {"model": schemas.Error},
+                         409: {"model": schemas.Error},
                          413: {"model": schemas.Error}, 415: {"model": schemas.Error}, 422: {"model": schemas.Error}})
     def add_document(body: schemas.DocumentUpload, request: Request, state: AppState = Depends(get_state)):
         """Add a threat report to the knowledge base: chunked, linked to ATT&CK techniques, embedded and added to the
@@ -793,7 +927,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Could not read the file ({exc})") from exc
 
     @app.delete("/knowledge-base/documents/{doc_id}", status_code=204, tags=["Research"],
-                dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 404: {"model": schemas.Error}})
+                dependencies=[Depends(require_admin)],
+                responses={401: {"model": schemas.Error}, 403: {"model": schemas.Error}, 404: {"model": schemas.Error}})
     def delete_document(doc_id: str, state: AppState = Depends(get_state)):
         try:
             state.library.delete(doc_id)
@@ -802,7 +937,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/knowledge-base/sync", response_model=schemas.SyncResult, tags=["Research"],
-              dependencies=[Depends(require_key)], responses={401: {"model": schemas.Error}, 409: {"model": schemas.Error}})
+              dependencies=[Depends(require_admin)],
+              responses={401: {"model": schemas.Error}, 403: {"model": schemas.Error}, 409: {"model": schemas.Error}})
     def sync_documents(state: AppState = Depends(get_state)):
         """Read the advisory feeds now (CISA by default) and add new advisories about the live model's techniques."""
         try:

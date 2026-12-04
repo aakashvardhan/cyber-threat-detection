@@ -98,7 +98,8 @@ def window_summary(state, incident) -> dict:
     outcomes = Counter(e["outcome"] for e in out)
     ports = Counter(e["port"] for e in out if e["port"] is not None)
     two_hop = [e for e in g["edges"] if e["in_two_hop"]]
-    return {"window_start": g["window_start"], "windows": len(g["windows"]),
+    return {"window_start": g["window_start"], "seen_at": (g.get("seen_at") or {}).get(g["window_start"]),
+            "windows": len(g["windows"]),
             "targets": len({e["destination_ip"] for e in out}),
             "attempts": sum(e["connection_count"] for e in out),
             "top_ports": [p for p, _ in ports.most_common(3)],
@@ -125,7 +126,8 @@ def _traffic(incident) -> list[dict]:
     """Flagged edges per window over the incident's lifetime (the report's "when it happened" chart)."""
     by: dict = {}
     for e in incident.edges:
-        row = by.setdefault(e.window_start, {"window_start": iso(e.window_start), "edges": 0, "max_probability": 0.0})
+        row = by.setdefault(e.window_start, {"window_start": iso(e.window_start), "seen_at": e.seen_at, "edges": 0,
+                                             "max_probability": 0.0})
         row["edges"] += 1
         row["max_probability"] = max(row["max_probability"], round(float(e.attack_probability), 4))
     return [by[k] for k in sorted(by)][-48:]
@@ -168,12 +170,16 @@ def incident_section(state, incident, detail_fn, wait_s: float) -> dict:
             "verdict", "mitre_candidates", "tactic_prediction", "related_incident_ids", "models")
     section = {k: detail.get(k) for k in keep}
     section["window"] = window_summary(state, incident)
-    section["edges"] = [{k: e[k] for k in ("event_id", "window_start", "destination_ip", "attack_probability")}
+    section["edges"] = [{k: e.get(k) for k in ("event_id", "window_start", "seen_at", "destination_ip", "attack_probability")}
                         for e in detail["edges"][:MAX_EDGES]]
     section["explanation"] = {k: explanation.get(k) for k in
-                              ("status", "mode", "model", "groundedness", "sentences", "next_steps", "stale", "message")}
-    section["evidence"] = [{**{k: e.get(k) for k in ("evidence_id", "source", "level", "ref", "title", "url")},
-                            "text": (e.get("text") or "")[:MAX_EVIDENCE_TEXT]} for e in (detail.get("evidence") or [])]
+                              ("status", "mode", "model", "groundedness", "summary", "sentences", "next_steps", "stale",
+                               "message")}
+    # the report cites the same top-k chunks as the console (knowledge-graph facts go in the knowledge-graph panel)
+    section["evidence"] = [{**{k: e.get(k) for k in ("evidence_id", "source", "level", "ref", "title", "url", "rank",
+                                                      "similarity", "source_label")},
+                            "text": (e.get("text") or "")[:MAX_EVIDENCE_TEXT]}
+                           for e in (detail.get("evidence") or []) if e.get("cited", e.get("source") != "graph")]
     section["mitigations"] = [{**m, "applied": m["mitigation_id"] in applied} for m in detail["mitigations"]]
     section["model_explanation"] = ({k: model_ex.get(k) for k in ("status", "method", "edge", "edge_features",
                                                                    "node_features", "faithfulness")}
