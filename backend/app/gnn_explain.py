@@ -213,11 +213,13 @@ class ModelExplainer:
     def _run(self, incident_id: str, edge, key: str) -> None:
         started = time.perf_counter()
         try:
-            rows = self.data.rows(edge.window_start)
-            edge_idx = int(rows.index.get_loc(edge.row))
-            graph = self.detector.build_graph(rows)
-            names_e, names_n = self.detector.edge_feature_names, self.detector.node_feature_names
-            raw = explain_edge(self.model, graph, edge_idx, names_e, names_n, self.epochs)
+            from app.native import NATIVE    # one native job at a time (app/native.py)
+            with NATIVE:
+                rows = self.data.rows(edge.window_start)
+                edge_idx = int(rows.index.get_loc(edge.row))
+                graph = self.detector.build_graph(rows)
+                names_e, names_n = self.detector.edge_feature_names, self.detector.node_feature_names
+                raw = explain_edge(self.model, graph, edge_idx, names_e, names_n, self.epochs)
             update = {"status": "ready", "method": self.method, **present(raw, rows, edge_idx, names_e, names_n),
                       "seconds": round(time.perf_counter() - started, 2), "computed_at": now_iso()}
         except Exception as exc:  # noqa: BLE001 - shown on the page instead of failing the request

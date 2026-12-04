@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from app.detectors import Detector, Prediction
+from app.native import NATIVE
 from app.store import apply_state
 from app.knowledge import KnowledgeBase
 from app.replay_data import ReplayData
@@ -206,7 +207,8 @@ class ReplayState:
         self.batch_count += 1
         batch, seen_at = self.batch_count, arrival_now()
         rows = self.data.rows(window)
-        prediction: Prediction = self.detector.predict(rows)
+        with NATIVE:                               # see app/native.py (Windows crash with concurrent native code)
+            prediction: Prediction = self.detector.predict(rows)
         threshold = self.detector.threshold
         new_ids, updated_ids = [], []
 

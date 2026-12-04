@@ -38,6 +38,7 @@ def load_env(path: Path) -> None:
     # no login page and no background feed in an evaluation: the script calls /detect itself, in this process only
     os.environ["LOGIN"] = "off"
     os.environ["LIVE_AUTOSTART"] = "false"
+    os.environ["KB_SYNC_HOURS"] = "0"            # no CISA sync running beside the evaluation (Windows crash, app/native.py)
 
 
 def main() -> None:
