@@ -16,6 +16,9 @@ and reports
      binary metrics (correct_main, correct_any, mentions_truth, hit) use the exact McNemar test,
      continuous metrics use the Wilcoxon signed-rank test; both report the mean difference with a paired
      bootstrap 95% CI.
+Within each comparison the p-values are also Holm-adjusted across its metrics (p_holm), so a single small p-value
+among many metrics is not over-read. Primary comparisons: top-k k = 5 vs k = 3 (Recall@k, faithfulness) and
+GraphRAG vs vector (answer correctness).
 Writes eval_stats.json.
 """
 from __future__ import annotations
@@ -76,6 +79,15 @@ def paired(a: pd.Series, b: pd.Series, metric: str) -> dict | None:
     return out
 
 
+def holm(block: dict) -> None:
+    """Holm-adjust the p-values of one comparison family in place (adds p_holm)."""
+    items = sorted(((r["p"], m) for m, r in block.items()), key=lambda x: x[0])
+    k, running = len(items), 0.0
+    for i, (p, m) in enumerate(items):
+        running = max(running, min(1.0, (k - i) * p))
+        block[m]["p_holm"] = round(running, 4)
+
+
 def load_judge(folder: Path) -> dict[str, pd.DataFrame]:
     runs = {}
     for f in sorted(folder.glob("eval_rag_judge_*.csv")):
@@ -83,8 +95,10 @@ def load_judge(folder: Path) -> dict[str, pd.DataFrame]:
         if run.endswith("dryrun"):
             continue
         df = pd.read_csv(f)
-        if "error" in df:
-            df = df[df["error"].isna()]
+        if "error" in df:                     # a contextual-judge error voids only the contextual metrics of that row
+            ctx = [m for m in ("contextual_precision", "contextual_recall", "contextual_relevancy", "faithfulness",
+                               "answer_relevancy", "unsupported_claims") if m in df]
+            df.loc[df["error"].notna(), ctx] = np.nan
         for m in [*JUDGE_METRICS, "detector_correct"]:
             if m in df:
                 df[m] = as_float(df[m])
@@ -122,11 +136,12 @@ def main() -> None:
                     r = paired(runs[a][m], runs[b][m], m)
                     if r:
                         block[m] = r
+            holm(block)
             result["comparisons"][f"{b} vs {a}"] = block
 
     topk = folder / "eval_top_k.csv"
     if topk.exists():
-        df = pd.read_csv(topk)
+        df = pd.read_csv(topk).rename(columns=lambda c: c[:-2] if c.endswith("@k") else c)
         for m in TOPK_METRICS:
             if m in df:
                 df[m] = as_float(df[m])
@@ -141,6 +156,7 @@ def main() -> None:
                         r = paired(wide[a][m], wide[5][m], m)
                         if r:
                             block[m] = r
+                holm(block)
                 result["comparisons"][f"k=5 vs k={a}"] = block
 
     Path(folder / "eval_stats.json").write_text(json.dumps(result, indent=2))
@@ -161,7 +177,7 @@ def main() -> None:
         print(f"\n== {name}: difference [95% CI], test, p")
         for m, r in block.items():
             print(f"  {m:22s} {r['mean_a']:.3f} -> {r['mean_b']:.3f}  diff {r['diff_b_minus_a']:+.3f} "
-                  f"[{r['diff_ci95'][0]:+.3f}, {r['diff_ci95'][1]:+.3f}]  {r['test']}, p = {r['p']}  (n={r['n']})")
+                  f"[{r['diff_ci95'][0]:+.3f}, {r['diff_ci95'][1]:+.3f}]  {r['test']}, p = {r['p']}, Holm p = {r.get('p_holm')}  (n={r['n']})")
     print("\n-> eval_stats.json")
 
 

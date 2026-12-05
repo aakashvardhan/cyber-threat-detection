@@ -287,6 +287,7 @@ test('14. Knowledge base lists the predicted techniques and opens one', async ({
 });
 
 test('15. Incident chat answers a follow-up question with sources', async ({ page, request }) => {
+  test.setTimeout(6 * 60_000);   // two LLM answers may each wait up to 2 minutes under provider rate limits
   const list = await api(request, 'GET', '/incidents');
   const id = list.incidents[0].incident_id;
   const probe = await request.get(`${API}/incidents/${id}/chat`, { headers: { 'X-API-Key': KEY } });

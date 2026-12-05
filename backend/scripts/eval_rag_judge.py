@@ -24,7 +24,9 @@ ground-truth technique?
 --oracle replaces the detector's technique by the incident's ground-truth technique (its most frequent label) before
 the explanation is built, so retrieval and generation are measured as if detection were perfect. Comparing a run
 with and without --oracle on the same incidents splits the errors into detection errors and explanation-layer
-errors. Outputs get the suffix _oracle.
+errors. Outputs get the suffix _oracle. The override is applied to every labelled incident, so the history that
+GraphRAG reads from earlier incidents is corrected too, and an oracle run always uses the in-memory incident store,
+so its explanations can never be reused by the console.
 Outputs: eval_rag_judge.csv (one row per incident) and eval_rag_judge_summary.json.
 --judge-model picks another Groq model as the judge (default: the backend's LLM_MODEL).
 --dry-run checks the pipeline without calling any LLM.
@@ -83,9 +85,10 @@ def retry(fn, tries: int = 8):
         try:
             return fn()
         except Exception as exc:  # noqa: BLE001
-            if i == tries - 1:
-                raise
             response = getattr(exc, "response", None)
+            code = getattr(response, "status_code", None)
+            if i == tries - 1 or (code is not None and 400 <= code < 500 and code != 429):
+                raise                                   # permanent errors (bad model, key, request) are not retried
             wait = min(60, 15 * (i + 1))
             if response is not None and response.status_code == 429:
                 try:
@@ -206,6 +209,8 @@ def main() -> None:
         os.environ["RETRIEVER"] = args.retriever
     if args.rerank:
         os.environ["RERANK"] = "true" if args.rerank == "on" else "false"
+    if args.oracle:
+        os.environ["INCIDENT_STORE"] = "memory"       # oracle explanations must never reach the console's store
 
     import numpy as np
     import pandas as pd
@@ -251,7 +256,7 @@ def main() -> None:
                 if v is not None and not (isinstance(v, float) and np.isnan(v)):
                     counts.update(str(x).split(".")[0] for x in v)
             return counts.most_common(1)[0][0] if counts else None
-        for inc in sample.inc:
+        for inc in incidents:                          # all labelled incidents, so GraphRAG's history is corrected too
             truth_main = main_truth(inc)
             if truth_main:
                 inc.technique_override = truth_main     # the explanation layer uses incident.effective_technique
@@ -316,11 +321,19 @@ def main() -> None:
         names = [f"{t} {kb.technique_name(t)}" for t in truth]
         try:
             if args.dry_run:
-                cv = {"main_technique": inc.technique_id, "other_techniques": [], "main_is_true": "yes" if row["detector_correct"] else "no",
+                cv = {"main_technique": inc.effective_technique, "other_techniques": [],
+                      "main_is_true": "yes" if inc.effective_technique.split(".")[0] in truth else "no",
                       "true_named": "yes" if row["mentions_truth"] else "no"}
             else:
-                cv = correctness_call(settings, judge_model, json.dumps(
-                    {"TRUE TECHNIQUES": names, "EXPLANATION": full_text}, ensure_ascii=False))
+                payload = json.dumps({"TRUE TECHNIQUES": names, "EXPLANATION": full_text}, ensure_ascii=False)
+                try:
+                    cv = correctness_call(settings, judge_model, payload)
+                except Exception as exc:  # noqa: BLE001 - judge model not available on this account: use the backend's model
+                    code = getattr(getattr(exc, "response", None), "status_code", None)
+                    if code not in (400, 403, 404) or judge_model == settings.llm_model:
+                        raise
+                    cv = correctness_call(settings, settings.llm_model, payload)
+                    row["correctness_fallback"] = settings.llm_model
             row.update({"main_technique": cv.get("main_technique"), "correct_main": yes(cv.get("main_is_true")),
                         "correct_any": yes(cv.get("true_named")) or row["mentions_truth"]})
         except Exception as exc:  # noqa: BLE001
@@ -370,14 +383,21 @@ def main() -> None:
     if args.dry_run:
         tag += "_dryrun"          # never mistaken for real results by add_graph_rag_metrics.py
     out.to_csv(f"eval_rag_judge_{tag}.csv", index=False)
-    ok = (out[out.get("error").isna()] if "error" in out else out).copy()
-    metrics = ["contextual_precision", "contextual_recall", "contextual_relevancy", "faithfulness", "answer_relevancy",
-               "correct_main", "correct_any", "mentions_truth"]
+    # contextual-judge errors remove a row from the contextual metrics only; correctness keeps every row it scored
+    out = out.copy()
     for m in ("correct_main", "correct_any", "mentions_truth"):
-        if m in ok:
-            ok[m] = ok[m].astype(float)
+        if m in out:
+            out[m] = out[m].astype(float)
+    contextual = ["contextual_precision", "contextual_recall", "contextual_relevancy", "faithfulness", "answer_relevancy"]
+    if "error" in out:
+        out.loc[out["error"].notna(), [m for m in contextual if m in out]] = np.nan
+    ok = out
+    metrics = [*contextual, "correct_main", "correct_any", "mentions_truth"]
     mean = lambda g, m: round(float(g[m].dropna().mean()), 4) if m in g and g[m].notna().any() else None
-    summary = {"retriever": tag, "rerank_model": reranker.name if reranker else None, "incidents": len(sample), "judged": len(ok), "judge_model": judge_model,
+    summary = {"retriever": tag, "rerank_model": reranker.name if reranker else None, "incidents": len(sample), "judged": int(ok["error"].isna().sum()) if "error" in ok else len(ok),
+               "correctness_scored": int(ok["correct_main"].notna().sum()) if "correct_main" in ok else 0,
+               "correctness_missing": int(ok["correct_main"].isna().sum()) if "correct_main" in ok else len(ok),
+               "judge_model": judge_model,
                "generator_model": settings.llm_model,
                "explanations_by_llm": int((ok["mode"] == "llm").sum()) if "mode" in ok else 0,
                **{m: mean(ok, m) for m in metrics},

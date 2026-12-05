@@ -9,8 +9,9 @@ windows of 1,000 to 1,000,000 edges and times each stage:
   gpu    - the same forward pass on a CUDA GPU (if available), plus the copy to the GPU
 
 Synthetic windows: edges are sampled with replacement from the real test split (so the traffic features are
-realistic), and their endpoints are reassigned to a pool of hosts so that the window forms one connected graph
-with an average degree of about --degree edges per host. Only timing is measured; the predictions are not scored.
+realistic), and their endpoints are drawn at random from a pool of hosts sized for an average of about --degree edges
+per host (a random graph; it can contain a few small disconnected parts, which does not change the per-edge cost of
+the GraphSAGE layers). Only timing is measured; the predictions are not scored.
 
 Run from backend/ (paths as in the app's .env):
     python scripts/bench_window_scale.py
@@ -53,6 +54,7 @@ def timed(fn, repeats: int, sync=None):
     for _ in range(repeats):
         if sync:
             sync()
+        out = None                                   # release the previous result before the next call
         t0 = time.perf_counter()
         out = fn()
         if sync:
@@ -100,8 +102,17 @@ def main() -> None:
 
         if cuda:
             sync = torch.cuda.synchronize
-            torch.cuda.reset_peak_memory_stats()
-            copy_s, gdata = timed(lambda: data.to("cuda"), args.repeats, sync)
+            copies = []
+            for _ in range(args.repeats):                          # Data.to moves in place: copy a fresh CPU clone each time
+                fresh = data.clone()
+                sync(); t0 = time.perf_counter()
+                gdata = fresh.to("cuda")
+                sync(); copies.append(time.perf_counter() - t0)
+                if len(copies) < args.repeats:
+                    del gdata, fresh
+                    torch.cuda.empty_cache()
+            copy_s = float(np.median(copies))
+            torch.cuda.reset_peak_memory_stats()                   # peak for one graph copy plus one forward pass
             with torch.no_grad():
                 gpu_model(gdata)                                   # warm-up (kernel selection)
                 gpu_s, _ = timed(lambda: gpu_model(gdata), args.repeats, sync)
