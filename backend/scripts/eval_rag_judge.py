@@ -13,6 +13,18 @@ For N labelled test incidents it lets the app build each explanation exactly as 
              Answer Relevancy      share of explanation statements that address the incident
 
 The expected answer is the MITRE ATT&CK definition of the incident's ground-truth technique.
+
+Answer correctness (a second, short judge call per incident): does the explanation name the incident's
+ground-truth technique?
+  correct_main   the technique the explanation attributes the activity to is a ground-truth technique
+  correct_any    a ground-truth technique is named at all (as the main attribution or as a possible alternative)
+  mentions_truth rule-based: the explanation text contains a ground-truth technique ID or name (no LLM)
+--correctness-only skips the long judge call (contextual and generator metrics) and computes only these.
+
+--oracle replaces the detector's technique by the incident's ground-truth technique (its most frequent label) before
+the explanation is built, so retrieval and generation are measured as if detection were perfect. Comparing a run
+with and without --oracle on the same incidents splits the errors into detection errors and explanation-layer
+errors. Outputs get the suffix _oracle.
 Outputs: eval_rag_judge.csv (one row per incident) and eval_rag_judge_summary.json.
 --judge-model picks another Groq model as the judge (default: the backend's LLM_MODEL).
 --dry-run checks the pipeline without calling any LLM.
@@ -54,6 +66,14 @@ Judge only from the texts given. Return one JSON object with exactly these keys:
                                                          // no = contradicted; idk = not in the input
 "statements": every sentence of the EXPLANATION, each
    {"statement": "...", "relevant": "yes" or "no"}    // does it help explain THIS incident?
+"""
+
+CORRECTNESS_PROMPT = """You check which MITRE ATT&CK technique an incident explanation attributes the activity to.
+Judge only from the EXPLANATION text. Return one JSON object with exactly these keys:
+"main_technique": the technique the explanation says the activity is (ID and/or name as written), or "" if none
+"other_techniques": a list of other techniques it names as possible, related or next steps (may be empty)
+"main_is_true": "yes" or "no"     // is main_technique one of the TRUE TECHNIQUES (same ID, a sub-technique of it, or same name)?
+"true_named": "yes" or "no"       // is any TRUE TECHNIQUE named anywhere in the EXPLANATION (main or other)?
 """
 
 
@@ -99,6 +119,38 @@ def judge_call(settings, model: str, user: str) -> dict:
     return CACHE.cached("judge", model, JUDGE_PROMPT, user, lambda: retry(call), {"temperature": 0})
 
 
+def correctness_call(settings, model: str, user: str) -> dict:
+    import requests
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {settings.llm_api_key}"}
+    body = {"model": model, "temperature": 0, "max_tokens": 800,
+            "messages": [{"role": "system", "content": CORRECTNESS_PROMPT}, {"role": "user", "content": user}],
+            "response_format": {"type": "json_object"}}
+    if model.startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = "low"
+
+    def call():
+        r = requests.post(f"{settings.llm_base_url.rstrip('/')}/chat/completions", headers=headers, json=body,
+                          timeout=max(settings.llm_timeout_s, 90))
+        r.raise_for_status()
+        text = r.json()["choices"][0]["message"]["content"] or ""
+        return json.loads(text[text.find("{"): text.rfind("}") + 1])
+    if CACHE is None:
+        return retry(call)
+    return CACHE.cached("correctness", model, CORRECTNESS_PROMPT, user, lambda: retry(call), {"temperature": 0})
+
+
+def mentions(text: str, truth: list[str], kb) -> bool:
+    """Rule-based: a ground-truth technique ID (T1110, T1110.001) or its name appears in the text."""
+    low = text.lower()
+    for t in truth:
+        if re.search(rf"\b{re.escape(t)}(\.\d{{3}})?\b", text, re.I):
+            return True
+        name = (kb.technique_name(t) or "").strip().lower()
+        if len(name) > 3 and name in low:
+            return True
+    return False
+
+
 def yes(v) -> bool:
     return str(v).strip().lower().startswith("y")
 
@@ -139,6 +191,10 @@ def main() -> None:
     parser.add_argument("--cache", default=str(HERE / ".eval_cache" / "llm_cache.sqlite"), help="LLM answer cache file")
     parser.add_argument("--no-cache", action="store_true", help="always call the LLM APIs")
     parser.add_argument("--rerank", choices=["on", "off"], default=None, help="cross-encoder reranking of the evidence")
+    parser.add_argument("--oracle", action="store_true",
+                        help="explain each incident with its ground-truth technique instead of the detector's")
+    parser.add_argument("--correctness-only", action="store_true",
+                        help="only answer correctness (short judge call); skip the contextual/generator judge")
     args = parser.parse_args()
     global CACHE
     from llm_cache import LLMCache
@@ -185,6 +241,22 @@ def main() -> None:
     sample = pd.concat([frame[frame.technique == t].sample(min((frame.technique == t).sum(), max(2, round(f * args.n))),
                                                            random_state=42) for t, f in share.items()]).head(args.n)
     print(f"{len(incidents)} labelled incidents, sampling {len(sample)}; judge: {judge_model}", flush=True)
+    if args.oracle:
+        from collections import Counter
+
+        def main_truth(inc):
+            counts = Counter()
+            for e in inc.edges:
+                v = data.frame.loc[e.row, "mitre_targets"] if "mitre_targets" in data.frame else None
+                if v is not None and not (isinstance(v, float) and np.isnan(v)):
+                    counts.update(str(x).split(".")[0] for x in v)
+            return counts.most_common(1)[0][0] if counts else None
+        for inc in sample.inc:
+            truth_main = main_truth(inc)
+            if truth_main:
+                inc.technique_override = truth_main     # the explanation layer uses incident.effective_technique
+                inc.explanation, inc.evidence, inc.retrieval_trace = None, [], None
+        print("   oracle: explanations use the ground-truth technique", flush=True)
 
     # 1) explanations, exactly as the console builds them, one incident at a time (Groq rate limits);
     #    the app's LLM call is wrapped with retries so a 429 does not fall back to the template
@@ -225,7 +297,9 @@ def main() -> None:
         expected = " ".join(f"{t} {kb.technique_name(t)}: {re.sub(r'[(]Citation:[^)]*[)]', '', str((kb.technique(t) or {}).get('description', '')))[:450]}"
                             for t in truth)
         evidence = [{"id": e["evidence_id"], "source": e["source"], "title": e["title"], "text": e["text"][:350]} for e in d["evidence"]]
-        explanation = " ".join(s["text"] for s in d["explanation"]["sentences"])
+        ex = d["explanation"]
+        explanation = " ".join([ex.get("summary") or "", *(s["text"] for s in ex["sentences"])]).strip()
+        full_text = " ".join([explanation, *(ex.get("next_steps") or [])])
         # the same incident record the explanation LLM saw (incl. attack probability, ports, behaviour check)
         from app.behavior import event_fields
         from app.explain import incident_brief
@@ -236,8 +310,24 @@ def main() -> None:
         user = json.dumps({"INCIDENT": brief, "EVIDENCE": evidence, "EXPLANATION": explanation, "EXPECTED ANSWER": expected},
                           ensure_ascii=False)
         row = {"incident_id": inc.incident_id, "detector_technique": inc.technique_id, "truth": ",".join(truth),
-               "detector_correct": inc.technique_id.split(".")[0] in truth, "mode": d["explanation"].get("mode"),
+               "detector_correct": inc.technique_id.split(".")[0] in truth, "explained_technique": inc.effective_technique, "mode": d["explanation"].get("mode"),
                "groundedness": d["explanation"].get("groundedness"), "evidence_items": len(evidence)}
+        row["mentions_truth"] = mentions(full_text, truth, kb)
+        names = [f"{t} {kb.technique_name(t)}" for t in truth]
+        try:
+            if args.dry_run:
+                cv = {"main_technique": inc.technique_id, "other_techniques": [], "main_is_true": "yes" if row["detector_correct"] else "no",
+                      "true_named": "yes" if row["mentions_truth"] else "no"}
+            else:
+                cv = correctness_call(settings, judge_model, json.dumps(
+                    {"TRUE TECHNIQUES": names, "EXPLANATION": full_text}, ensure_ascii=False))
+            row.update({"main_technique": cv.get("main_technique"), "correct_main": yes(cv.get("main_is_true")),
+                        "correct_any": yes(cv.get("true_named")) or row["mentions_truth"]})
+        except Exception as exc:  # noqa: BLE001
+            row["correctness_error"] = f"{type(exc).__name__}: {exc}"
+        if args.correctness_only:
+            print(f"   checked {inc.incident_id}: correct_main={row.get('correct_main')} correct_any={row.get('correct_any')}", flush=True)
+            return row
         try:
             if args.dry_run:
                 verdict = {"evidence": [{"id": e["id"], "relevant_to_incident": "yes", "useful_for_expected": "yes" if i == 0 else "no"} for i, e in enumerate(evidence)],
@@ -273,17 +363,26 @@ def main() -> None:
     tag = settings.retriever if st.graph_rag is not None or settings.retriever != "graph" else "vector"
     if reranker is not None:
         tag += "_rerank"
+    if args.oracle:
+        tag += "_oracle"
+    if args.correctness_only:
+        tag += "_correctness"
     if args.dry_run:
         tag += "_dryrun"          # never mistaken for real results by add_graph_rag_metrics.py
     out.to_csv(f"eval_rag_judge_{tag}.csv", index=False)
-    ok = out[out.get("error").isna()] if "error" in out else out
-    metrics = ["contextual_precision", "contextual_recall", "contextual_relevancy", "faithfulness", "answer_relevancy"]
+    ok = (out[out.get("error").isna()] if "error" in out else out).copy()
+    metrics = ["contextual_precision", "contextual_recall", "contextual_relevancy", "faithfulness", "answer_relevancy",
+               "correct_main", "correct_any", "mentions_truth"]
+    for m in ("correct_main", "correct_any", "mentions_truth"):
+        if m in ok:
+            ok[m] = ok[m].astype(float)
     mean = lambda g, m: round(float(g[m].dropna().mean()), 4) if m in g and g[m].notna().any() else None
     summary = {"retriever": tag, "rerank_model": reranker.name if reranker else None, "incidents": len(sample), "judged": len(ok), "judge_model": judge_model,
                "generator_model": settings.llm_model,
                "explanations_by_llm": int((ok["mode"] == "llm").sum()) if "mode" in ok else 0,
                **{m: mean(ok, m) for m in metrics},
-               "unsupported_claims_per_explanation": round(float(ok["unsupported_claims"].mean()), 2) if len(ok) else None,
+               "unsupported_claims_per_explanation": round(float(ok["unsupported_claims"].mean()), 2)
+               if "unsupported_claims" in ok and len(ok) else None,
                "groundedness": mean(ok, "groundedness"),
                "llm_cache": CACHE.stats(),
                "when_detector_technique_right": {m: mean(ok[ok.detector_correct], m) for m in metrics},

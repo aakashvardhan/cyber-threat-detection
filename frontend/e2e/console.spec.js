@@ -26,6 +26,7 @@ async function batches(page) {
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async ({ request }) => {
+  test.setTimeout(10 * 60_000);   // warming up 150+ windows takes minutes on a slower (e.g. Windows) machine
   const health = await request.get(`${API}/health`);
   expect(health.ok(), `Backend not reachable at ${API}. Start it first (backend/README.md).`).toBeTruthy();
   await api(request, 'POST', '/detect', { reset: true });
@@ -56,6 +57,7 @@ test('1. Overview loads data from the backend', async ({ page }) => {
 
 test('2. Speed is x1 to x8 batches per second, and Next attack is offered', async ({ page }) => {
   await page.goto('/');
+  await expect(page.locator('.replay-speed select option')).toHaveCount(4);   // wait for the live bar to render
   const speeds = await page.locator('.replay-speed select option').evaluateAll((o) => o.map((x) => x.value));
   expect(speeds).toEqual(['1', '2', '4', '8']);
   await expect(page.locator('.replay-speed select')).toContainText('×4');
@@ -296,10 +298,12 @@ test('15. Incident chat answers a follow-up question with sources', async ({ pag
   await chat.getByRole('button', { name: /Which groups use this technique/ }).click();
   await expect(chat.locator('.chat-user')).toContainText('Which groups use this technique');
   await expect(chat.locator('.chat-assistant')).toBeVisible({ timeout: 30_000 });
+  await expect(chat.locator('.chat-assistant .generating')).toHaveCount(0, { timeout: 120_000 });   // answer written
   await expect(chat.locator('.chat-assistant .cite').first()).toBeVisible();
   await chat.getByLabel('Question').fill('How do I mitigate it?');
   await chat.getByRole('button', { name: 'Ask' }).click();
   await expect(chat.locator('.chat-assistant')).toHaveCount(2, { timeout: 30_000 });
+  await expect(chat.locator('.chat-assistant .generating')).toHaveCount(0, { timeout: 120_000 });   // not the placeholder
   await page.reload();                                                   // the conversation is kept by the backend
   await expect(page.getByRole('button', { name: /^Ask about this incident/ })).toContainText('2');
   await page.getByRole('button', { name: /^Ask about this incident/ }).click();
