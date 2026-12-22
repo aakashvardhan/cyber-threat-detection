@@ -1,7 +1,7 @@
 # Versions match the local .venv the notebooks were verified with.
 # torch is installed separately in the Dockerfile from the CUDA 12.6 wheel index.
 laya==0.4.15
-transformers==5.22.0
+transformers==5.25.0
 safetensors==0.8.0
 huggingface_hub==2.4.0
 torch-geometric==2.8.1
